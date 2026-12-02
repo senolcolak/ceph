@@ -31,6 +31,11 @@
 #include <tuple>
 #include <variant>
 
+#include <fmt/format.h>
+#if FMT_VERSION >= 90000
+#include <fmt/ostream.h>
+#endif
+
 #ifdef WITH_CRIMSON
 #include <boost/smart_ptr/local_shared_ptr.hpp>
 #endif
@@ -41,22 +46,25 @@
 #include "msg/msg_types.h"
 #include "include/common_fwd.h" // for CephContext
 #include "include/compat.h"
-#include "include/types.h"
+#include "include/container_ios.h"
+#include "include/errorcode32.h"
 #include "include/utime.h"
 #include "include/CompatSet.h"
+#include "common/bitset_set.h"
 #include "common/dout.h"
 #include "common/histogram.h" // for pow2_hist_t
 #include "include/interval_set.h"
 #include "include/inline_memory.h"
-#include "common/Formatter.h"
 #include "common/hobject.h"
-#include "common/snap_types.h"
 #include "common/ceph_mutex.h"
-#include "common/strtol.h" // for ritoa()
 #include "HitSet.h"
 #include "librados/ListObjectImpl.h"
 #include "pg_features.h"
-#include "ECTypes.h"
+#include "ECTypes.h" // for raw_shard_id_t
+
+namespace ceph { class Formatter; }
+class CrushWrapper;
+class SnapContext;
 
 #define CEPH_OSD_ONDISK_MAGIC "ceph osd volume v026"
 
@@ -85,6 +93,9 @@
 
 /// min recovery priority for MBackfillReserve
 #define OSD_RECOVERY_PRIORITY_MIN 0
+
+// base pool-migration priority
+#define OSD_POOL_MIGRATION_PRIORITY_BASE 60
 
 /// base backfill priority for MBackfillReserve
 #define OSD_BACKFILL_PRIORITY_BASE 100
@@ -192,12 +203,7 @@ struct pg_shard_t {
   std::string get_osd() const { return (osd == NO_OSD ? "NONE" : std::to_string(osd)); }
   void encode(ceph::buffer::list &bl) const;
   void decode(ceph::buffer::list::const_iterator &bl);
-  void dump(ceph::Formatter *f) const {
-    f->dump_unsigned("osd", osd);
-    if (shard != shard_id_t::NO_SHARD) {
-      f->dump_unsigned("shard", static_cast<unsigned>(shard));
-    }
-  }
+  void dump(ceph::Formatter *f) const;
   static std::list<pg_shard_t> generate_test_instances() {
     std::list<pg_shard_t> o;
     o.emplace_back();
@@ -230,9 +236,7 @@ public:
   virtual ~IsPGReadablePredicate() {}
 };
 
-inline std::ostream& operator<<(std::ostream& out, const osd_reqid_t& r) {
-  return out << r.name << "." << r.inc << ":" << r.tid;
-}
+std::ostream& operator<<(std::ostream& out, const osd_reqid_t& r);
 
 inline bool operator==(const osd_reqid_t& l, const osd_reqid_t& r) {
   return (l.name == r.name) && (l.inc == r.inc) && (l.tid == r.tid);
@@ -314,20 +318,13 @@ inline bool operator!=(const object_locator_t& l, const object_locator_t& r) {
   return !(l == r);
 }
 
-inline std::ostream& operator<<(std::ostream& out, const object_locator_t& loc)
-{
-  out << "@" << loc.pool;
-  if (!loc.nspace.empty())
-    out << ";" << loc.nspace;
-  if (!loc.key.empty())
-    out << ":" << loc.key;
-  return out;
-}
+std::ostream& operator<<(std::ostream& out, const object_locator_t& loc);
 
 struct request_redirect_t {
 private:
   object_locator_t redirect_locator; ///< this is authoritative
   std::string redirect_object; ///< If non-empty, the request goes to this object name
+  std::optional<hobject_t> redirect_migration_watermark; ///< Migration watermark for pool migration
 
   friend std::ostream& operator<<(std::ostream& out, const request_redirect_t& redir);
 public:
@@ -335,6 +332,11 @@ public:
   request_redirect_t() {}
   explicit request_redirect_t(const object_locator_t& orig, int64_t rpool) :
       redirect_locator(orig) { redirect_locator.pool = rpool; }
+  explicit request_redirect_t(const object_locator_t& orig, int64_t rpool, hobject_t migration_watermark) :
+      redirect_locator(orig) {
+    redirect_locator.pool = rpool;
+    redirect_migration_watermark = migration_watermark;
+  }
   explicit request_redirect_t(const object_locator_t& rloc) :
       redirect_locator(rloc) {}
   explicit request_redirect_t(const object_locator_t& orig,
@@ -349,7 +351,13 @@ public:
     if (!redirect_object.empty())
       obj = redirect_object;
   }
-
+  bool is_pool_migration() const {
+    return redirect_migration_watermark.has_value();
+  }
+  void update_migration_watermark(hobject_t & obj) const {
+    ceph_assert(is_pool_migration());
+    obj = *redirect_migration_watermark;
+  }
   void encode(ceph::buffer::list& bl) const;
   void decode(ceph::buffer::list::const_iterator& bl);
   void dump(ceph::Formatter *f) const;
@@ -357,10 +365,45 @@ public:
 };
 WRITE_CLASS_ENCODER(request_redirect_t)
 
-inline std::ostream& operator<<(std::ostream& out, const request_redirect_t& redir) {
-  out << "object " << redir.redirect_object << ", locator{" << redir.redirect_locator << "}";
-  return out;
-}
+std::ostream& operator<<(std::ostream& out, const request_redirect_t& redir);
+
+/**
+ * osd_core_hint_t
+ *
+ * Sent by a Crimson OSD in MOSDOpReply (an optional field of v9, which
+ * older decoders ignore): the reactor core that owns the PG addressed by
+ * the op, and the port on which that core accepts client connections -
+ * on the IP of the OSD's address the client already uses. Advisory only:
+ * an op sent to any of the OSD's addresses is still served. Versioned, so
+ * that it may carry more (e.g. a per-core IP) later.
+ */
+struct osd_core_hint_t {
+  uint16_t core = 0;  // no more cores than ports
+  uint16_t port = 0;
+
+  osd_core_hint_t() = default;
+  osd_core_hint_t(uint16_t core, uint16_t port)
+    : core(core), port(port) {}
+
+  bool operator==(const osd_core_hint_t&) const = default;
+
+  void encode(ceph::buffer::list& bl) const;
+  void decode(ceph::buffer::list::const_iterator& bl);
+  void dump(ceph::Formatter *f) const;
+  static std::list<osd_core_hint_t> generate_test_instances();
+};
+WRITE_CLASS_ENCODER(osd_core_hint_t)
+
+namespace fmt {
+template <>
+struct formatter<osd_core_hint_t> {
+  constexpr auto parse(fmt::format_parse_context& ctx) { return ctx.begin(); }
+  template <typename FormatContext>
+  auto format(const osd_core_hint_t& h, FormatContext& ctx) const {
+    return fmt::format_to(ctx.out(), "core {} port {}", h.core, h.port);
+  }
+};
+} // namespace fmt
 
 // Internal OSD op flags - set by the OSD based on the op types
 enum {
@@ -379,6 +422,7 @@ enum {
   CEPH_OSD_RMW_FLAG_EC_DIRECT_READ  = (1 << 13),
   CEPH_OSD_RMW_FLAG_EC_SYNC_READ    = (1 << 14),
   CEPH_OSD_RMW_FLAG_CLASS_READ_DATA = (1 << 15),
+  CEPH_OSD_RMW_FLAG_PRIMARY_ONLY    = (1 << 16),
 };
 
 
@@ -481,28 +525,9 @@ struct pg_t {
   // strong ordering is supported
   auto operator<=>(const pg_t&) const noexcept = default;
 
-  void encode(ceph::buffer::list& bl) const {
-    using ceph::encode;
-    __u8 v = 1;
-    encode(v, bl);
-    encode(m_pool, bl);
-    encode(m_seed, bl);
-    encode((int32_t)-1, bl); // was preferred
-  }
-  void decode(ceph::buffer::list::const_iterator& bl) {
-    using ceph::decode;
-    __u8 v;
-    decode(v, bl);
-    decode(m_pool, bl);
-    decode(m_seed, bl);
-    bl += sizeof(int32_t); // was preferred
-  }
-  void decode_old(ceph::buffer::list::const_iterator& bl) {
-    using ceph::decode;
-    old_pg_t opg;
-    decode(opg, bl);
-    *this = opg;
-  }
+  void encode(ceph::buffer::list& bl) const;
+  void decode(ceph::buffer::list::const_iterator& bl);
+  void decode_old(ceph::buffer::list::const_iterator& bl);
   void dump(ceph::Formatter *f) const;
   static std::list<pg_t> generate_test_instances();
 };
@@ -598,22 +623,9 @@ struct spg_t {
     return ghobject_t::make_snapmapper(pgid.pool(), pgid.ps(), shard);
   }
 
-  void encode(ceph::buffer::list &bl) const {
-    ENCODE_START(1, 1, bl);
-    encode(pgid, bl);
-    encode(shard, bl);
-    ENCODE_FINISH(bl);
-  }
-  void decode(ceph::buffer::list::const_iterator& bl) {
-    DECODE_START(1, bl);
-    decode(pgid, bl);
-    decode(shard, bl);
-    DECODE_FINISH(bl);
-  }
-  void dump(ceph::Formatter *f) const {
-    f->dump_stream("pgid") << pgid;
-    f->dump_unsigned("shard", static_cast<unsigned>(shard));
-  }
+  void encode(ceph::buffer::list &bl) const;
+  void decode(ceph::buffer::list::const_iterator& bl);
+  void dump(ceph::Formatter *f) const;
   static std::list<spg_t> generate_test_instances() {
     std::list<spg_t> o;
     o.emplace_back();
@@ -808,10 +820,7 @@ public:
 
 WRITE_CLASS_ENCODER(coll_t)
 
-inline std::ostream& operator<<(std::ostream& out, const coll_t& c) {
-  out << c.to_str();
-  return out;
-}
+std::ostream& operator<<(std::ostream& out, const coll_t& c);
 
 #if FMT_VERSION >= 90000
 template <> struct fmt::formatter<coll_t> : fmt::ostream_formatter {};
@@ -836,14 +845,7 @@ namespace std {
   };
 } // namespace std
 
-inline std::ostream& operator<<(std::ostream& out, const ceph_object_layout &ol)
-{
-  out << pg_t(ol.ol_pgid);
-  int su = ol.ol_stripe_unit;
-  if (su)
-    out << ".su=" << su;
-  return out;
-}
+std::ostream& operator<<(std::ostream& out, const ceph_object_layout &ol);
 
 struct denc_coll_t {
   coll_t coll;
@@ -917,40 +919,12 @@ public:
   std::string get_key_name() const;
 
   // key must point to the beginning of a block of 32 chars
-  inline void get_key_name(char* key) const {
-    // Below is equivalent of sprintf("%010u.%020llu");
-    key[31] = 0;
-    ritoa<uint64_t, 10, 20>(version, key + 31);
-    key[10] = '.';
-    ritoa<uint32_t, 10, 10>(epoch, key + 10);
-  }
+  void get_key_name(char* key) const;
 
-  void encode(ceph::buffer::list &bl) const {
-#if defined(CEPH_LITTLE_ENDIAN)
-    bl.append((char *)this, sizeof(version_t) + sizeof(epoch_t));
-#else
-    using ceph::encode;
-    encode(version, bl);
-    encode(epoch, bl);
-#endif
-  }
-  void decode(ceph::buffer::list::const_iterator &bl) {
-#if defined(CEPH_LITTLE_ENDIAN)
-    bl.copy(sizeof(version_t) + sizeof(epoch_t), (char *)this);
-#else
-    using ceph::decode;
-    decode(version, bl);
-    decode(epoch, bl);
-#endif
-  }
-  void decode(ceph::buffer::list& bl) {
-    auto p = std::cbegin(bl);
-    decode(p);
-  }
-  void dump(ceph::Formatter *f) const {
-    f->dump_unsigned("version", version);
-    f->dump_unsigned("epoch", epoch);
-  }
+  void encode(ceph::buffer::list &bl) const;
+  void decode(ceph::buffer::list::const_iterator &bl);
+  void decode(ceph::buffer::list& bl);
+  void dump(ceph::Formatter *f) const;
   static std::list<eversion_t> generate_test_instances() {
     std::list<eversion_t> o;
     o.emplace_back();
@@ -978,9 +952,7 @@ inline bool operator>(const eversion_t& l, const eversion_t& r) {
 inline bool operator>=(const eversion_t& l, const eversion_t& r) {
   return (l.epoch == r.epoch) ? (l.version >= r.version):(l.epoch >= r.epoch);
 }
-inline std::ostream& operator<<(std::ostream& out, const eversion_t& e) {
-  return out << e.epoch << "'" << e.version;
-}
+std::ostream& operator<<(std::ostream& out, const eversion_t& e);
 
 namespace std {
 template <>
@@ -1065,6 +1037,11 @@ WRITE_CLASS_ENCODER_FEATURES(objectstore_perf_stat_t)
 #define PG_STATE_FAILED_REPAIR      (1ULL << 32) // A repair failed to fix all errors
 #define PG_STATE_LAGGY              (1ULL << 33) // PG is laggy/unreabable due to slow/delayed pings
 #define PG_STATE_WAIT               (1ULL << 34) // PG is waiting for prior intervals' readable period to expire
+#define PG_STATE_MIGRATION_WAIT     (1ULL << 35) // PG is waiting to start migration to a new pool
+#define PG_STATE_MIGRATING          (1ULL << 36) // PG is migrating
+#define PG_STATE_MIGRATION_TOOFULL  (1ULL << 37) // PG migration can't proceed: too full
+#define PG_STATE_MIGRATION_UNFOUND  (1ULL << 38) // PG migration can't proceed: unreadable object
+#define PG_STATE_MIGRATION_ERROR    (1ULL << 39) // PG migration can't proceed: other error
 
 std::string pg_state_string(uint64_t state);
 std::string pg_vector_string(const std::vector<int32_t> &a);
@@ -1088,10 +1065,7 @@ struct pool_snap_info_t {
 };
 WRITE_CLASS_ENCODER_FEATURES(pool_snap_info_t)
 
-inline std::ostream& operator<<(std::ostream& out, const pool_snap_info_t& si) {
-  return out << si.snapid << '(' << si.name << ' ' << si.stamp << ')';
-}
-
+std::ostream& operator<<(std::ostream& out, const pool_snap_info_t& si);
 
 /*
  * pool_opts_t
@@ -1216,14 +1190,6 @@ private:
 };
 WRITE_CLASS_ENCODER_FEATURES(pool_opts_t)
 
-template <typename T, typename... Ts>
-std::ostream& operator<<(std::ostream& out, const std::variant<T, Ts...>& v) {
-  std::visit([&out](const auto& value) {
-    out << value;
-  }, v);
-  return out;
-}
-
 struct pg_merge_meta_t {
   pg_t source_pgid;
   epoch_t ready_epoch = 0;
@@ -1232,34 +1198,9 @@ struct pg_merge_meta_t {
   eversion_t source_version;
   eversion_t target_version;
 
-  void encode(ceph::buffer::list& bl) const {
-    ENCODE_START(1, 1, bl);
-    encode(source_pgid, bl);
-    encode(ready_epoch, bl);
-    encode(last_epoch_started, bl);
-    encode(last_epoch_clean, bl);
-    encode(source_version, bl);
-    encode(target_version, bl);
-    ENCODE_FINISH(bl);
-  }
-  void decode(ceph::buffer::list::const_iterator& p) {
-    DECODE_START(1, p);
-    decode(source_pgid, p);
-    decode(ready_epoch, p);
-    decode(last_epoch_started, p);
-    decode(last_epoch_clean, p);
-    decode(source_version, p);
-    decode(target_version, p);
-    DECODE_FINISH(p);
-  }
-  void dump(ceph::Formatter *f) const {
-    f->dump_stream("source_pgid") << source_pgid;
-    f->dump_unsigned("ready_epoch", ready_epoch);
-    f->dump_unsigned("last_epoch_started", last_epoch_started);
-    f->dump_unsigned("last_epoch_clean", last_epoch_clean);
-    f->dump_stream("source_version") << source_version;
-    f->dump_stream("target_version") << target_version;
-  }
+  void encode(ceph::buffer::list& bl) const;
+  void decode(ceph::buffer::list::const_iterator& p);
+  void dump(ceph::Formatter *f) const;
   static std::list<pg_merge_meta_t> generate_test_instances() {
     std::list<pg_merge_meta_t> o;
     o.emplace_back();
@@ -1517,6 +1458,8 @@ struct pg_pool_t {
   uint64_t flags = 0;           ///< FLAG_*
   __u8 type = 0;                ///< TYPE_*
   __u8 size = 0, min_size = 0;  ///< number of osds in each pg
+  __u8 replica = 0;             ///< number of replicas per zone
+  __u8 num_zones = 1;           ///< number of zones
   __u8 crush_rule = 0;          ///< crush placement rule
   __u8 object_hash = 0;         ///< hash mapping object name to ps
   pg_autoscale_mode_t pg_autoscale_mode = pg_autoscale_mode_t::UNKNOWN;
@@ -1671,6 +1614,30 @@ public:
                                      ///< user does not specify any expected value
   bool fast_read = false;            ///< whether turn on fast read on the pool or not
   shard_id_set nonprimary_shards; ///< EC partial writes: shards that cannot become a primary
+
+  // Pool migration
+  std::optional<int64_t> migration_src; ///< pool we are migrating from
+  std::optional<int64_t> migration_target; ///< pool we are migrating to
+  std::optional<int64_t> migration_root; ///< chain-root source pool, recorded on
+                                          ///< the migration tip. Set while this pool
+                                          ///< is the tip, cleared when it becomes a
+                                          ///< source stub. Permanent across
+                                          ///< migration completion (unlike
+                                          ///< migration_src).
+  std::set<pg_t> migrating_pgs; ///< PGs currently migrating. Any higher value PGs have completed migration
+  uint32_t lowest_migrated_pg = 0; ///< PG with the lowest ID that has completed migration
+
+  void clear_migrating_pgs() { migrating_pgs.clear(); }
+
+  bool is_migrating() const { return migration_src.has_value() || migration_target.has_value(); }
+  bool is_migration_src() const { return migration_target.has_value(); }
+  bool is_migration_target() const { return migration_src.has_value(); }
+  bool is_pg_migrating(pg_t pgid) const { return migrating_pgs.contains(pgid); }
+  bool has_pg_migrated(pg_t pgid) const {
+    return is_migration_src() &&
+      (pgid.ps() >= lowest_migrated_pg) &&
+      !is_pg_migrating(pgid);
+  }
   pool_opts_t opts; ///< options
 
   typedef enum {
@@ -1782,7 +1749,20 @@ public:
 
   pg_pool_t() = default;
 
-  void dump(ceph::Formatter *f) const;
+  // When `crush` is non-null, `show_rule_names` is true, and the
+  // pool's crush rule still exists, an extra `crush_rule_name`
+  // string is emitted alongside the (always-int) `crush_rule`
+  // field. Defaults preserve the existing JSON schema.
+  void dump(ceph::Formatter *f,
+            const CrushWrapper *crush = nullptr,
+            bool show_rule_names = false) const;
+
+  // Renders the pool fields used by `pg_pool_t`'s stream operator
+  // (which delegates here with `crush == nullptr`). When `crush`
+  // is non-null and the pool's rule still exists, `crush_rule` is
+  // rendered as the rule name instead of the numeric id; otherwise
+  // the numeric id is used so the output is never misleading.
+  void print(std::ostream& out, const CrushWrapper *crush = nullptr) const;
 
   const utime_t &get_create_time() const { return create_time; }
   uint64_t get_flags() const { return flags; }
@@ -1802,6 +1782,8 @@ public:
   unsigned get_type() const { return type; }
   unsigned get_size() const { return size; }
   unsigned get_min_size() const { return min_size; }
+  unsigned get_num_zones() const { return num_zones; }
+  unsigned get_replica() const { return replica; }
   int get_crush_rule() const { return crush_rule; }
   int get_object_hash() const { return object_hash; }
   const char *get_object_hash_name() const {
@@ -1820,7 +1802,8 @@ public:
   uint64_t get_auid() const { return auid; }
 
   uint8_t get_ec_data_shard_count() const {
-    return ec_data_shard_count.value_or(nonprimary_shards.size() + 1);
+    return ec_data_shard_count.value_or(
+      nonprimary_shards.size() / get_num_zones() + 1);
   }
 
   void set_snap_seq(snapid_t s) { snap_seq = s; }
@@ -1849,8 +1832,16 @@ public:
     return has_flag(FLAG_EC_OPTIMIZATIONS);
   }
 
+  bool allows_nonprimary_reads() const {
+    return !is_tier() && !has_tiers() && (get_dedup_tier() <= 0);
+  }
+
   bool is_crimson() const {
     return has_flag(FLAG_CRIMSON);
+  }
+
+  bool is_bulk() const {
+    return has_flag(FLAG_BULK);
   }
 
   bool can_shift_osds() const {
@@ -1877,6 +1868,30 @@ public:
   // return, for a given pg, the fraction (denominator) of the total
   // pool size that it represents.
   unsigned get_pg_num_divisor(pg_t pgid) const;
+
+  int64_t get_pg_num_min() const {
+    int64_t pg_num_min = 0;
+    opts.get(pool_opts_t::PG_NUM_MIN, &pg_num_min);
+    return pg_num_min;
+  }
+
+  int64_t get_pg_num_max() const {
+    int64_t pg_num_max = 0;
+    opts.get(pool_opts_t::PG_NUM_MAX, &pg_num_max);
+    return pg_num_max;
+  }
+
+  int64_t get_target_size_bytes() const {
+    int64_t target_size_bytes = 0;
+    opts.get(pool_opts_t::TARGET_SIZE_BYTES, &target_size_bytes);
+    return target_size_bytes;
+  }
+
+  double get_target_size_ratio() const {
+    double target_size_ratio = 0.0;
+    opts.get(pool_opts_t::TARGET_SIZE_RATIO, &target_size_ratio);
+    return target_size_ratio;
+  }
 
   bool is_pending_merge(pg_t pgid, bool *target) const;
 
@@ -1980,9 +1995,11 @@ public:
   /// choose a random hash position within a pg
   uint32_t get_random_pg_position(pg_t pgid, uint32_t seed) const;
 
-  /// EC partial writes: test if a shard is a non-primary
+  /// EC partial writes: test if a shard is a non-primary. A shard of a zone
+  /// that the pool no longer has is one if its relative shard is.
   bool is_nonprimary_shard(const shard_id_t shard) const {
-    return !nonprimary_shards.empty() && nonprimary_shards.contains(shard);
+    return !nonprimary_shards.empty() &&
+      nonprimary_shards.contains(get_relative_shard(shard));
   }
 
   void set_shard_mapping(std::vector<shard_id_t> && mapping) {
@@ -1998,6 +2015,35 @@ public:
     } else {
       return shard_id_t::NO_SHARD;
     }
+  }
+
+  int get_zone_size() const {
+    return size / get_num_zones();
+  }
+
+  /// EC multi-zone: convert absolute shard ID to relative shard ID
+  /// For multi-zone EC pools: absolute_shard = relative_shard + zone * (k+m)
+  /// where k+m = pool.size
+  shard_id_t get_relative_shard(const shard_id_t shard) const {
+
+    // Fast path for common case (id < size) and negative shards
+    if (std::cmp_less(shard.id, get_zone_size())) {
+      return shard;
+    }
+    // Convert absolute to relative using modulo
+    return shard_id_t(shard.id % get_zone_size());
+  }
+
+  int get_shard_zone(const shard_id_t shard) const {
+    if (std::cmp_less(shard.id, get_zone_size())) {
+      return 0;
+    }
+    return shard.id / get_zone_size();
+  }
+
+  /// EC multi-zone: inverse of get_relative_shard() for the given zone
+  shard_id_t get_abs_shard(const shard_id_t rel_shard, int zone) const {
+    return shard_id_t(rel_shard.id + zone * get_zone_size());
   }
 
   void encode(ceph::buffer::list& bl, uint64_t features) const;
@@ -2065,6 +2111,8 @@ struct object_stat_sum_t {
   int64_t num_omap_bytes{0};
   int64_t num_omap_keys{0};
   int64_t num_objects_repaired{0};
+  int64_t num_objects_migrated{0};
+  int64_t num_bytes_migrated{0};
 
   object_stat_sum_t() = default;
 
@@ -2093,6 +2141,8 @@ struct object_stat_sum_t {
     FLOOR(num_objects_recovered);
     FLOOR(num_bytes_recovered);
     FLOOR(num_keys_recovered);
+    FLOOR(num_objects_migrated);
+    FLOOR(num_bytes_migrated);
     FLOOR(num_objects_dirty);
     FLOOR(num_whiteouts);
     FLOOR(num_objects_omap);
@@ -2156,6 +2206,8 @@ struct object_stat_sum_t {
     SPLIT(num_objects_recovered);
     SPLIT(num_bytes_recovered);
     SPLIT(num_keys_recovered);
+    SPLIT(num_objects_migrated);
+    SPLIT(num_bytes_migrated);
     SPLIT(num_objects_dirty);
     SPLIT(num_whiteouts);
     SPLIT(num_objects_omap);
@@ -2216,6 +2268,8 @@ struct object_stat_sum_t {
         sizeof(num_objects_recovered) +
         sizeof(num_bytes_recovered) +
         sizeof(num_keys_recovered) +
+        sizeof(num_objects_migrated) +
+        sizeof(num_bytes_migrated) +
         sizeof(num_shallow_scrub_errors) +
         sizeof(num_deep_scrub_errors) +
         sizeof(num_objects_dirty) +
@@ -2732,12 +2786,7 @@ inline bool operator!=(const osd_stat_t& l, const osd_stat_t& r) {
   return !(l == r);
 }
 
-inline std::ostream& operator<<(std::ostream& out, const osd_stat_t& s) {
-  return out << "osd_stat(" << s.statfs << ", "
-	     << "peers " << s.hb_peers
-	     << " op hist " << s.op_queue_age_hist.h
-	     << ")";
-}
+std::ostream& operator<<(std::ostream& out, const osd_stat_t& s);
 
 /*
  * summation over an entire pool
@@ -2957,6 +3006,47 @@ struct pg_history_t {
   /// upper bound on how long prior interval readable (relative to encode time)
   ceph::timespan prior_readable_until_ub = ceph::timespan::zero();
 
+  /**
+   * PG vulnerability-window onset, merged across peers (unlike pg_stat_t's
+   * same-named fields, which are only ever wholesale-copied, never merged
+   * -- see merge() below). last_degraded stays pinned at the true onset
+   * once latched; vuln_window_reported is a separate "recorded up to"
+   * marker (the time of the clean publish that closed the last window)
+   * that gates re-recording, so last_degraded itself never needs to be
+   * artificially moved. last_clean is set to vuln_window_reported's value
+   * on each close and is not read by newer code; it is kept for peers on
+   * older code, whose merge() anchors on it. None of these fields change
+   * on an ordinary clean publish, so that publish can still persist via
+   * _fastinfo.
+   */
+  utime_t last_degraded;
+  utime_t last_clean;
+  utime_t vuln_window_reported;
+
+  /**
+   * Active-rebuild span onset (pg_rebuild_duration's counterpart to
+   * last_degraded above), merged across peers the same way -- see merge()
+   * below. Unlike last_degraded, which closes when the PG reaches clean,
+   * a rebuild span closes whenever Recovering/Backfilling simply ends,
+   * independent of whether the PG ever reaches clean:
+   * rebuild_span_reported is this field's own "recorded up to" marker,
+   * serving the same role vuln_window_reported serves for last_degraded.
+   */
+  utime_t last_rebuild_active_start;
+  utime_t rebuild_span_reported;
+
+  /**
+   * Active-rebuild time accrued by the current episode's already-
+   * paused spans (each one folded in by PeeringState::
+   * pause_rebuild_span()), excluding any still-armed span. Means
+   * nothing on its own -- only relative to last_rebuild_active_start,
+   * so it travels with whichever side's onset wins in merge() below,
+   * rather than being merged independently. Recorded, together with
+   * that still-armed span, by PeeringState::close_rebuild_span();
+   * zeroed after recording.
+   */
+  utime_t rebuild_active_accum;
+
   friend bool operator==(const pg_history_t& l, const pg_history_t& r) {
     return
       l.epoch_created == r.epoch_created &&
@@ -2975,7 +3065,13 @@ struct pg_history_t {
       l.last_scrub_stamp == r.last_scrub_stamp &&
       l.last_deep_scrub_stamp == r.last_deep_scrub_stamp &&
       l.last_clean_scrub_stamp == r.last_clean_scrub_stamp &&
-      l.prior_readable_until_ub == r.prior_readable_until_ub;
+      l.prior_readable_until_ub == r.prior_readable_until_ub &&
+      l.last_degraded == r.last_degraded &&
+      l.last_clean == r.last_clean &&
+      l.vuln_window_reported == r.vuln_window_reported &&
+      l.last_rebuild_active_start == r.last_rebuild_active_start &&
+      l.rebuild_span_reported == r.rebuild_span_reported &&
+      l.rebuild_active_accum == r.rebuild_active_accum;
   }
 
   pg_history_t() {}
@@ -3055,6 +3151,84 @@ struct pg_history_t {
       last_clean_scrub_stamp = other.last_clean_scrub_stamp;
       modified = true;
     }
+
+    // vuln_window_reported only ever advances, so a plain max-merge. It
+    // is merged first because it anchors the onset merge below.
+    if (other.vuln_window_reported > vuln_window_reported) {
+      vuln_window_reported = other.vuln_window_reported;
+      modified = true;
+    }
+    // last_clean is not read by newer code (see the field comment above);
+    // a plain max-merge keeps it meaningful for peers on older code.
+    if (other.last_clean > last_clean) {
+      last_clean = other.last_clean;
+      modified = true;
+    }
+    // Vulnerability-window onset: not monotonic, so take the EARLIEST
+    // still-open onset (whoever noticed the transition first), anchored
+    // against the merged vuln_window_reported. If neither side is open,
+    // both onsets are just stale leftovers, so fall back to a plain max.
+    {
+      const bool mine_open = last_degraded > vuln_window_reported;
+      const bool other_open = other.last_degraded > vuln_window_reported;
+      utime_t merged_last_degraded;
+      if (mine_open && other_open) {
+        merged_last_degraded = std::min(last_degraded, other.last_degraded);
+      } else if (mine_open) {
+        merged_last_degraded = last_degraded;
+      } else if (other_open) {
+        merged_last_degraded = other.last_degraded;
+      } else {
+        // Neither side shows a currently-open window, so last_degraded is
+        // just a stale marker from a past (already-closed) episode on each
+        // side -- treat it as an ordinary monotonic value here and take the
+        // max, exactly like vuln_window_reported above.
+        merged_last_degraded = std::max(last_degraded, other.last_degraded);
+      }
+      if (merged_last_degraded != last_degraded) {
+        last_degraded = merged_last_degraded;
+        modified = true;
+      }
+    }
+
+    // Active-rebuild span onset + its pause accumulator
+    // (rebuild_active_accum). Like last_degraded, non-monotonic, but
+    // there's no "clean" field to anchor against -- a span closes on a
+    // pause OR a genuine finish alike (pause_rebuild_span()/
+    // close_rebuild_span()). So rebuild_span_reported instead marks
+    // "this side's most recent transition of either kind": whichever
+    // side's is strictly newer simply has newer information and its
+    // onset+accum pair wins outright -- the two always travel together,
+    // since accum only means anything relative to the onset it was
+    // accrued against. Equal reported values (the ordinary case right
+    // after a handover) fall back to the earliest-open-onset rule above.
+    if (other.rebuild_span_reported > rebuild_span_reported) {
+      rebuild_span_reported = other.rebuild_span_reported;
+      last_rebuild_active_start = other.last_rebuild_active_start;
+      rebuild_active_accum = other.rebuild_active_accum;
+      modified = true;
+    } else if (other.rebuild_span_reported == rebuild_span_reported) {
+      const bool mine_open = last_rebuild_active_start > rebuild_span_reported;
+      const bool other_open = other.last_rebuild_active_start > rebuild_span_reported;
+      // Adopt other's onset+accum if it has something open that this
+      // side doesn't, or started earlier (earliest open onset wins).
+      utime_t merged_onset = last_rebuild_active_start;
+      utime_t merged_accum = rebuild_active_accum;
+      bool adopt_other = other_open &&
+        (!mine_open || other.last_rebuild_active_start < last_rebuild_active_start);
+      if (adopt_other) {
+        merged_onset = other.last_rebuild_active_start;
+        merged_accum = other.rebuild_active_accum;
+      }
+      if (merged_onset != last_rebuild_active_start) {
+        last_rebuild_active_start = merged_onset;
+        modified = true;
+      }
+      if (merged_accum != rebuild_active_accum) {
+        rebuild_active_accum = merged_accum;
+        modified = true;
+      }
+    }
     return modified;
   }
 
@@ -3084,18 +3258,7 @@ struct pg_history_t {
 };
 WRITE_CLASS_ENCODER(pg_history_t)
 
-inline std::ostream& operator<<(std::ostream& out, const pg_history_t& h) {
-  out << "ec=" << h.epoch_created << "/" << h.epoch_pool_created
-      << " lis/c=" << h.last_interval_started
-      << "/" << h.last_interval_clean
-      << " les/c/f=" << h.last_epoch_started << "/" << h.last_epoch_clean
-      << "/" << h.last_epoch_marked_full
-      << " sis=" << h.same_interval_since;
-  if (h.prior_readable_until_ub != ceph::timespan::zero()) {
-    out << " pruub=" << h.prior_readable_until_ub;
-  }
-  return out;
-}
+std::ostream& operator<<(std::ostream& out, const pg_history_t& h);
 
 
 /**
@@ -3183,29 +3346,7 @@ struct pg_info_t {
 };
 WRITE_CLASS_ENCODER(pg_info_t)
 
-inline std::ostream& operator<<(std::ostream& out, const pg_info_t& pgi) 
-{
-  out << pgi.pgid << "(";
-  if (pgi.dne())
-    out << " DNE";
-  if (pgi.is_empty())
-    out << " empty";
-  else {
-    out << " v " << pgi.last_update;
-    if (pgi.last_complete != pgi.last_update)
-      out << " lc " << pgi.last_complete;
-    out << " (" << pgi.log_tail << "," << pgi.last_update << "]";
-  }
-  if (pgi.is_incomplete())
-    out << " lb " << pgi.last_backfill;
-  //out << " c " << pgi.epoch_created;
-  out << " local-lis/les=" << pgi.last_interval_started
-      << "/" << pgi.last_epoch_started;
-  out << " n=" << pgi.stats.stats.sum.num_objects;
-  out << " " << pgi.history
-      << ")";
-  return out;
-}
+std::ostream& operator<<(std::ostream& out, const pg_info_t& pgi);
 
 /**
  * pg_fast_info_t - common pg_info_t fields
@@ -3221,12 +3362,12 @@ inline std::ostream& operator<<(std::ostream& out, const pg_info_t& pgi)
 struct pg_fast_info_t {
   eversion_t last_update;
   eversion_t last_complete;
-  version_t last_user_version;
+  version_t last_user_version = 0;
   std::map<shard_id_t,std::pair<eversion_t,eversion_t>> partial_writes_last_complete;
-  epoch_t partial_writes_last_complete_epoch;
+  epoch_t partial_writes_last_complete_epoch = 0;
   struct { // pg_stat_t stats
     eversion_t version;
-    version_t reported_seq;
+    version_t reported_seq = 0;
     utime_t last_fresh;
     utime_t last_active;
     utime_t last_peered;
@@ -3234,17 +3375,17 @@ struct pg_fast_info_t {
     utime_t last_unstale;
     utime_t last_undegraded;
     utime_t last_fullsized;
-    int64_t log_size;  // (also ondisk_log_size, which has the same value)
+    int64_t log_size = 0;  // (also ondisk_log_size, which has the same value)
     struct { // object_stat_collection_t stats;
       struct { // objct_stat_sum_t sum
-	int64_t num_bytes;    // in bytes
-	int64_t num_objects;
-	int64_t num_object_copies;
-	int64_t num_rd;
-	int64_t num_rd_kb;
-	int64_t num_wr;
-	int64_t num_wr_kb;
-	int64_t num_objects_dirty;
+	int64_t num_bytes = 0;    // in bytes
+	int64_t num_objects = 0;
+	int64_t num_object_copies = 0;
+	int64_t num_rd = 0;
+	int64_t num_rd_kb = 0;
+	int64_t num_wr = 0;
+	int64_t num_wr_kb = 0;
+	int64_t num_objects_dirty = 0;
       } sum;
     } stats;
   } stats;
@@ -3305,99 +3446,9 @@ struct pg_fast_info_t {
     return true;
   }
 
-  void encode(ceph::buffer::list& bl) const {
-    ENCODE_START(3, 1, bl);
-    encode(last_update, bl);
-    encode(last_complete, bl);
-    encode(last_user_version, bl);
-    encode(stats.version, bl);
-    encode(stats.reported_seq, bl);
-    encode(stats.last_fresh, bl);
-    encode(stats.last_active, bl);
-    encode(stats.last_peered, bl);
-    encode(stats.last_clean, bl);
-    encode(stats.last_unstale, bl);
-    encode(stats.last_undegraded, bl);
-    encode(stats.last_fullsized, bl);
-    encode(stats.log_size, bl);
-    encode(stats.stats.sum.num_bytes, bl);
-    encode(stats.stats.sum.num_objects, bl);
-    encode(stats.stats.sum.num_object_copies, bl);
-    encode(stats.stats.sum.num_rd, bl);
-    encode(stats.stats.sum.num_rd_kb, bl);
-    encode(stats.stats.sum.num_wr, bl);
-    encode(stats.stats.sum.num_wr_kb, bl);
-    encode(stats.stats.sum.num_objects_dirty, bl);
-    encode(partial_writes_last_complete, bl);
-    encode(partial_writes_last_complete_epoch, bl);
-    ENCODE_FINISH(bl);
-  }
-  void decode(ceph::buffer::list::const_iterator& p) {
-    DECODE_START(3, p);
-    decode(last_update, p);
-    decode(last_complete, p);
-    decode(last_user_version, p);
-    decode(stats.version, p);
-    decode(stats.reported_seq, p);
-    decode(stats.last_fresh, p);
-    decode(stats.last_active, p);
-    decode(stats.last_peered, p);
-    decode(stats.last_clean, p);
-    decode(stats.last_unstale, p);
-    decode(stats.last_undegraded, p);
-    decode(stats.last_fullsized, p);
-    decode(stats.log_size, p);
-    decode(stats.stats.sum.num_bytes, p);
-    decode(stats.stats.sum.num_objects, p);
-    decode(stats.stats.sum.num_object_copies, p);
-    decode(stats.stats.sum.num_rd, p);
-    decode(stats.stats.sum.num_rd_kb, p);
-    decode(stats.stats.sum.num_wr, p);
-    decode(stats.stats.sum.num_wr_kb, p);
-    decode(stats.stats.sum.num_objects_dirty, p);
-    if (struct_v >= 2)
-      decode(partial_writes_last_complete, p);
-    if (struct_v >= 3)
-      decode(partial_writes_last_complete_epoch, p);
-    DECODE_FINISH(p);
-  }
-  void dump(ceph::Formatter *f) const {
-    f->dump_stream("last_update") << last_update;
-    f->dump_stream("last_complete") << last_complete;
-    f->dump_stream("last_user_version") << last_user_version;
-    f->open_array_section("partial_writes_last_complete");
-    for (const auto & [shard, versionrange] : partial_writes_last_complete) {
-      auto & [from, to]  = versionrange;
-      f->open_object_section("shard");
-      f->dump_int("id", int(shard));
-      f->dump_stream("from") << from;
-      f->dump_stream("to") << to;
-      f->close_section();
-    }
-    f->close_section();
-    f->dump_stream("partial_writes_last_complete_epoch") << partial_writes_last_complete_epoch;
-    f->open_object_section("stats");
-    f->dump_stream("version") << stats.version;
-    f->dump_unsigned("reported_seq", stats.reported_seq);
-    f->dump_stream("last_fresh") << stats.last_fresh;
-    f->dump_stream("last_active") << stats.last_active;
-    f->dump_stream("last_peered") << stats.last_peered;
-    f->dump_stream("last_clean") << stats.last_clean;
-    f->dump_stream("last_unstale") << stats.last_unstale;
-    f->dump_stream("last_undegraded") << stats.last_undegraded;
-    f->dump_stream("last_fullsized") << stats.last_fullsized;
-    f->dump_unsigned("log_size", stats.log_size);
-    f->dump_unsigned("ondisk_log_size", stats.log_size);
-    f->dump_unsigned("num_bytes", stats.stats.sum.num_bytes);
-    f->dump_unsigned("num_objects", stats.stats.sum.num_objects);
-    f->dump_unsigned("num_object_copies", stats.stats.sum.num_object_copies);
-    f->dump_unsigned("num_rd", stats.stats.sum.num_rd);
-    f->dump_unsigned("num_rd_kb", stats.stats.sum.num_rd_kb);
-    f->dump_unsigned("num_wr", stats.stats.sum.num_wr);
-    f->dump_unsigned("num_wr_kb", stats.stats.sum.num_wr_kb);
-    f->dump_unsigned("num_objects_dirty", stats.stats.sum.num_objects_dirty);
-    f->close_section();
-  }
+  void encode(ceph::buffer::list& bl) const;
+  void decode(ceph::buffer::list::const_iterator& p);
+  void dump(ceph::Formatter *f) const;
   static std::list<pg_fast_info_t> generate_test_instances() {
     std::list<pg_fast_info_t> o;
     o.emplace_back();
@@ -3511,18 +3562,7 @@ public:
     return past_intervals->add_interval(ec_pool, interval);
   }
 
-  void encode(ceph::buffer::list &bl) const {
-    ENCODE_START(1, 1, bl);
-    if (past_intervals) {
-      __u8 type = 2;
-      encode(type, bl);
-      past_intervals->encode(bl);
-    } else {
-      encode((__u8)0, bl);
-    }
-    ENCODE_FINISH(bl);
-  }
-
+  void encode(ceph::buffer::list &bl) const;
   void decode(ceph::buffer::list::const_iterator &bl);
 
   void dump(ceph::Formatter *f) const {
@@ -3568,6 +3608,8 @@ public:
     int32_t new_crush_member,
     bool old_allow_ec_optimizations,
     bool new_allow_ec_optimizations,
+    const std::set<pg_t>& old_migrating_pgs,
+    const std::set<pg_t>& new_migrating_pgs,
     pg_t pgid
     );
 
@@ -4033,14 +4075,7 @@ struct pg_query_t {
 };
 WRITE_CLASS_ENCODER_FEATURES(pg_query_t)
 
-inline std::ostream& operator<<(std::ostream& out, const pg_query_t& q) {
-  out << "query(" << q.get_type_name() << " " << q.since;
-  if (q.type == pg_query_t::LOG)
-    out << " " << q.history;
-  out << " epoch_sent " << q.epoch_sent;
-  out << ")";
-  return out;
-}
+std::ostream& operator<<(std::ostream& out, const pg_query_t& q);
 
 /**
  * pg_lease_t - readable lease metadata, from primary -> non-primary
@@ -4070,11 +4105,7 @@ struct pg_lease_t {
   void dump(ceph::Formatter *f) const;
   static std::list<pg_lease_t> generate_test_instances();
 
-  friend std::ostream& operator<<(std::ostream& out, const pg_lease_t& l) {
-    return out << "pg_lease(ru " << l.readable_until
-	       << " ub " << l.readable_until_ub
-	       << " int " << l.interval << ")";
-  }
+  friend std::ostream& operator<<(std::ostream& out, const pg_lease_t& l);
 };
 WRITE_CLASS_ENCODER(pg_lease_t)
 
@@ -4097,9 +4128,7 @@ struct pg_lease_ack_t {
   void dump(ceph::Formatter *f) const;
   static std::list<pg_lease_ack_t> generate_test_instances();
 
-  friend std::ostream& operator<<(std::ostream& out, const pg_lease_ack_t& l) {
-    return out << "pg_lease_ack(ruub " << l.readable_until_ub << ")";
-  }
+  friend std::ostream& operator<<(std::ostream& out, const pg_lease_ack_t& l);
 };
 WRITE_CLASS_ENCODER(pg_lease_ack_t)
 
@@ -4177,115 +4206,25 @@ public:
     swap(other.rollback_info_completed, rollback_info_completed);
     swap(other.max_required_version, max_required_version);
   }
-  void append_id(ModID id) {
-    using ceph::encode;
-    uint8_t _id(id);
-    encode(_id, bl);
-  }
-  void append(uint64_t old_size) {
-    if (!can_local_rollback || rollback_info_completed) {
-      return;
-    }
-    ENCODE_START(1, 1, bl);
-    append_id(APPEND);
-    encode(old_size, bl);
-    ENCODE_FINISH(bl);
-  }
-  void setattrs(std::map<std::string, std::optional<ceph::buffer::list>> &old_attrs) {
-    if (!can_local_rollback || rollback_info_completed) {
-      return;
-    }
-    ENCODE_START(1, 1, bl);
-    append_id(SETATTRS);
-    encode(old_attrs, bl);
-    ENCODE_FINISH(bl);
-  }
+  void append_id(ModID id);
+  void append(uint64_t old_size);
+  void setattrs(std::map<std::string, std::optional<ceph::buffer::list>> &old_attrs);
   void ec_omap(bool clear_omap, std::optional<ceph::buffer::list> omap_header,
-    std::vector<std::pair<OmapUpdateType, ceph::buffer::list>> &omap_updates) {
-    if(!can_local_rollback) {
-      return;
-    }
-    ENCODE_START(1, 1, bl);
-    append_id(EC_OMAP);
-    encode(clear_omap, bl);
-    encode(omap_header, bl);
-    encode(omap_updates, bl);
-    ENCODE_FINISH(bl);
-  }
-  bool rmobject(version_t deletion_version) {
-    if (!can_local_rollback || rollback_info_completed) {
-      return false;
-    }
-    ENCODE_START(1, 1, bl);
-    append_id(DELETE);
-    encode(deletion_version, bl);
-    ENCODE_FINISH(bl);
-    rollback_info_completed = true;
-    return true;
-  }
-  bool try_rmobject(version_t deletion_version) {
-    if (!can_local_rollback || rollback_info_completed) {
-      return false;
-    }
-    ENCODE_START(1, 1, bl);
-    append_id(TRY_DELETE);
-    encode(deletion_version, bl);
-    ENCODE_FINISH(bl);
-    rollback_info_completed = true;
-    return true;
-  }
-  void create() {
-    if (!can_local_rollback || rollback_info_completed) {
-      return;
-    }
-    rollback_info_completed = true;
-    ENCODE_START(1, 1, bl);
-    append_id(CREATE);
-    ENCODE_FINISH(bl);
-  }
-  void update_snaps(const std::set<snapid_t> &old_snaps) {
-    if (!can_local_rollback || rollback_info_completed) {
-      return;
-    }
-    ENCODE_START(1, 1, bl);
-    append_id(UPDATE_SNAPS);
-    encode(old_snaps, bl);
-    ENCODE_FINISH(bl);
-  }
+    std::vector<std::pair<OmapUpdateType, ceph::buffer::list>> &omap_updates);
+  bool rmobject(version_t deletion_version);
+  bool try_rmobject(version_t deletion_version);
+  void create();
+  void update_snaps(const std::set<snapid_t> &old_snaps);
   void rollback_extents(
    const version_t gen,
    const std::vector<std::pair<uint64_t, uint64_t>> &extents,
    const uint64_t object_size,
-   const std::vector<shard_id_set> &shards) {
-    ceph_assert(can_local_rollback);
-    ceph_assert(!rollback_info_completed);
-    if (max_required_version < 2) {
-      max_required_version = 2;
-    }
-    ENCODE_START(3, 2, bl);
-    append_id(ROLLBACK_EXTENTS);
-    encode(gen, bl);
-    encode(extents, bl);
-    encode(object_size, bl);
-    encode(shards, bl);
-    ENCODE_FINISH(bl);
-  }
+   const std::vector<shard_id_set> &shards);
 
   // Version for legacy EC (can be deleted when EC*L.cc is deleted.
   void rollback_extents(
    const version_t gen,
-   const std::vector<std::pair<uint64_t, uint64_t>> &extents) {
-    ceph_assert(can_local_rollback);
-    ceph_assert(!rollback_info_completed);
-    if (max_required_version < 2) {
-      max_required_version = 2;
-    }
-    ENCODE_START(2, 2, bl);
-    append_id(ROLLBACK_EXTENTS);
-    encode(gen, bl);
-    encode(extents, bl);
-    ENCODE_FINISH(bl);
-  }
+   const std::vector<std::pair<uint64_t, uint64_t>> &extents);
 
   // cannot be rolled back
   void mark_unrollbackable() {
@@ -4475,20 +4414,9 @@ template <> struct fmt::formatter<OSDOp> : fmt::ostream_formatter {};
 struct pg_log_op_return_item_t {
   int32_t rval;
   ceph::buffer::list bl;
-  void encode(ceph::buffer::list& p) const {
-    using ceph::encode;
-    encode(rval, p);
-    encode(bl, p);
-  }
-  void decode(ceph::buffer::list::const_iterator& p) {
-    using ceph::decode;
-    decode(rval, p);
-    decode(bl, p);
-  }
-  void dump(ceph::Formatter *f) const {
-    f->dump_int("rval", rval);
-    f->dump_unsigned("bl_length", bl.length());
-  }
+  void encode(ceph::buffer::list& p) const;
+  void decode(ceph::buffer::list::const_iterator& p);
+  void dump(ceph::Formatter *f) const;
   static std::list<pg_log_op_return_item_t> generate_test_instances() {
     std::list<pg_log_op_return_item_t> o;
     o.emplace_back();
@@ -4507,9 +4435,7 @@ struct pg_log_op_return_item_t {
 			 const pg_log_op_return_item_t& rhs) {
     return !(lhs == rhs);
   }
-  friend std::ostream& operator<<(std::ostream& out, const pg_log_op_return_item_t& i) {
-    return out << "r=" << i.rval << "+" << i.bl.length() << "b";
-  }
+  friend std::ostream& operator<<(std::ostream& out, const pg_log_op_return_item_t& i);
 };
 WRITE_CLASS_ENCODER(pg_log_op_return_item_t)
 namespace fmt {
@@ -4944,12 +4870,7 @@ public:
 };
 WRITE_CLASS_ENCODER(pg_log_t)
 
-inline std::ostream& operator<<(std::ostream& out, const pg_log_t& log)
-{
-  out << "log((" << log.tail << "," << log.head << "], crt="
-      << log.get_can_rollback_to() << ")";
-  return out;
-}
+std::ostream& operator<<(std::ostream& out, const pg_log_t& log);
 
 
 /**
@@ -4976,48 +4897,8 @@ struct pg_missing_item {
       clean_regions.mark_object_new();
   }
 
-  void encode(ceph::buffer::list& bl, uint64_t features) const {
-    using ceph::encode;
-    if (HAVE_FEATURE(features, SERVER_OCTOPUS)) {
-      // encoding a zeroed eversion_t to differentiate between OSD_RECOVERY_DELETES、
-      // SERVER_OCTOPUS and legacy unversioned encoding - a need value of 0'0 is not
-      // possible. This can be replaced with the legacy encoding
-      encode(eversion_t(), bl);
-      encode(eversion_t(-1, -1), bl);
-      encode(need, bl);
-      encode(have, bl);   
-      encode(static_cast<uint8_t>(flags), bl);
-      encode(clean_regions, bl);
-    } else {
-      encode(eversion_t(), bl);
-      encode(need, bl);
-      encode(have, bl);
-      encode(static_cast<uint8_t>(flags), bl);
-    }
-  }
-  void decode(ceph::buffer::list::const_iterator& bl) {
-    using ceph::decode;
-    eversion_t e, l;
-    decode(e, bl);
-    decode(l, bl);
-    if(l == eversion_t(-1, -1)) {
-      // support all
-      decode(need, bl);
-      decode(have, bl);
-      uint8_t f;
-      decode(f, bl);
-      flags = static_cast<missing_flags_t>(f);
-      decode(clean_regions, bl);
-     } else {
-      // support OSD_RECOVERY_DELETES
-      need = l;
-      decode(have, bl);
-      uint8_t f;
-      decode(f, bl);
-      flags = static_cast<missing_flags_t>(f); 
-      clean_regions.mark_fully_dirty();
-    }
-  }
+  void encode(ceph::buffer::list& bl, uint64_t features) const;
+  void decode(ceph::buffer::list::const_iterator& bl);
 
   void set_delete(bool is_delete) {
     flags = is_delete ? FLAG_DELETE : FLAG_NONE;
@@ -5035,12 +4916,7 @@ struct pg_missing_item {
     }
   }
 
-  void dump(ceph::Formatter *f) const {
-    f->dump_stream("need") << need;
-    f->dump_stream("have") << have;
-    f->dump_stream("flags") << flag_str();
-    f->dump_stream("clean_regions") << clean_regions;
-  }
+  void dump(ceph::Formatter *f) const;
   static std::list<pg_missing_item> generate_test_instances() {
     std::list<pg_missing_item> o;
     o.emplace_back();
@@ -5237,8 +5113,7 @@ public:
     return it->second.need;
   }
 
-  void claim(pg_missing_set&& o) {
-    static_assert(!TrackChanges, "Can't use claim with TrackChanges");
+  void claim(pg_missing_set&& o) requires(!TrackChanges) {
     missing = std::move(o.missing);
     rmissing = std::move(o.rmissing);
   }
@@ -5260,7 +5135,8 @@ public:
         // .have = nil
         missing_it->second = item(e.version, eversion_t(), e.is_delete());
         missing_it->second.clean_regions.mark_fully_dirty();
-      } else if (pool.is_nonprimary_shard(shard) && !e.is_written_shard(shard)) {
+      } else if (pool.is_nonprimary_shard(shard) &&
+                 !e.is_written_shard(pool.get_relative_shard(shard))) {
 	// new object, partial write and not already missing - skip
 	skipped = true;
       } else {
@@ -5279,7 +5155,7 @@ public:
         missing_it->second.clean_regions.mark_fully_dirty();
       else
         missing_it->second.clean_regions.merge(e.clean_regions);
-    } else if (pool.is_nonprimary_shard(shard) && !e.is_written_shard(shard)) {
+    } else if (pool.is_nonprimary_shard(shard) && !e.is_written_shard(pool.get_relative_shard(shard))) {
       // existing object, partial write and not already missing - skip
       skipped = true;
     } else {
@@ -5395,62 +5271,9 @@ public:
     rmissing.clear();
   }
 
-  void encode(ceph::buffer::list &bl, uint64_t features) const {
-    ENCODE_START(5, 2, bl)
-    encode(missing, bl, features);
-    encode(may_include_deletes, bl);
-    ENCODE_FINISH(bl);
-  }
-  void decode(ceph::buffer::list::const_iterator &bl, int64_t pool = -1) {
-    for (auto const &i: missing)
-      tracker.changed(i.first);
-    DECODE_START_LEGACY_COMPAT_LEN(5, 2, 2, bl);
-    decode(missing, bl);
-    if (struct_v >= 4) {
-      decode(may_include_deletes, bl);
-    }
-    DECODE_FINISH(bl);
-
-    if (struct_v < 3) {
-      // Handle hobject_t upgrade
-      std::map<hobject_t, item> tmp;
-      for (std::map<hobject_t, item>::iterator i =
-	     missing.begin();
-	   i != missing.end();
-	) {
-	if (!i->first.is_max() && i->first.pool == -1) {
-	  hobject_t to_insert(i->first);
-	  to_insert.pool = pool;
-	  tmp[to_insert] = i->second;
-	  missing.erase(i++);
-	} else {
-	  ++i;
-	}
-      }
-      missing.insert(tmp.begin(), tmp.end());
-    }
-
-    for (std::map<hobject_t,item>::iterator it =
-	   missing.begin();
-	 it != missing.end();
-	 ++it) {
-      rmissing_insert(it->second.need, it->first);
-    }
-    for (auto const &i: missing)
-      tracker.changed(i.first);
-  }
-  void dump(ceph::Formatter *f) const {
-    f->open_array_section("missing");
-    for (std::map<hobject_t,item>::const_iterator p =
-	   missing.begin(); p != missing.end(); ++p) {
-      f->open_object_section("item");
-      f->dump_stream("object") << p->first;
-      p->second.dump(f);
-      f->close_section();
-    }
-    f->close_section();
-    f->dump_bool("may_include_deletes", may_include_deletes);
-  }
+  void encode(ceph::buffer::list &bl, uint64_t features) const;
+  void decode(ceph::buffer::list::const_iterator &bl, int64_t pool = -1);
+  void dump(ceph::Formatter *f) const;
   template <typename F>
   void filter_objects(F &&f) {
     for (auto i = missing.begin(); i != missing.end();) {
@@ -5594,41 +5417,8 @@ struct pg_nls_response_template {
     }
     DECODE_FINISH(bl);
   }
-  void dump(ceph::Formatter *f) const {
-    f->dump_stream("handle") << handle;
-    f->open_array_section("entries");
-    for (auto p = entries.begin(); p != entries.end(); ++p) {
-      f->open_object_section("object");
-      f->dump_string("namespace", p->nspace);
-      f->dump_string("object", p->oid);
-      f->dump_string("key", p->locator);
-      f->close_section();
-    }
-    f->close_section();
-  }
-  static std::list<pg_nls_response_template> generate_test_instances() {
-    std::list<pg_nls_response_template<T>> o;
-    o.emplace_back();
-    o.emplace_back();
-    o.back().handle = hobject_t(object_t("hi"), "key", 1, 2, -1, "");
-    o.back().entries.push_back(librados::ListObjectImpl("", "one", ""));
-    o.back().entries.push_back(librados::ListObjectImpl("", "two", "twokey"));
-    o.back().entries.push_back(librados::ListObjectImpl("", "three", ""));
-    o.emplace_back();
-    o.back().handle = hobject_t(object_t("hi"), "key", 3, 4, -1, "");
-    o.back().entries.push_back(librados::ListObjectImpl("n1", "n1one", ""));
-    o.back().entries.push_back(librados::ListObjectImpl("n1", "n1two", "n1twokey"));
-    o.back().entries.push_back(librados::ListObjectImpl("n1", "n1three", ""));
-    o.emplace_back();
-    o.back().handle = hobject_t(object_t("hi"), "key", 5, 6, -1, "");
-    o.back().entries.push_back(librados::ListObjectImpl("", "one", ""));
-    o.back().entries.push_back(librados::ListObjectImpl("", "two", "twokey"));
-    o.back().entries.push_back(librados::ListObjectImpl("", "three", ""));
-    o.back().entries.push_back(librados::ListObjectImpl("n1", "n1one", ""));
-    o.back().entries.push_back(librados::ListObjectImpl("n1", "n1two", "n1twokey"));
-    o.back().entries.push_back(librados::ListObjectImpl("n1", "n1three", ""));
-    return o;
-  }
+  void dump(ceph::Formatter *f) const;
+  static std::list<pg_nls_response_template> generate_test_instances();
 };
 
 using pg_nls_response_t = pg_nls_response_template<librados::ListObjectImpl>;
@@ -5640,41 +5430,10 @@ struct pg_ls_response_t {
   collection_list_handle_t handle; 
   std::list<std::pair<object_t, std::string> > entries;
 
-  void encode(ceph::buffer::list& bl) const {
-    using ceph::encode;
-    __u8 v = 1;
-    encode(v, bl);
-    encode(handle, bl);
-    encode(entries, bl);
-  }
-  void decode(ceph::buffer::list::const_iterator& bl) {
-    using ceph::decode;
-    __u8 v;
-    decode(v, bl);
-    ceph_assert(v == 1);
-    decode(handle, bl);
-    decode(entries, bl);
-  }
-  void dump(ceph::Formatter *f) const {
-    f->dump_stream("handle") << handle;
-    f->open_array_section("entries");
-    for (std::list<std::pair<object_t, std::string> >::const_iterator p = entries.begin(); p != entries.end(); ++p) {
-      f->open_object_section("object");
-      f->dump_stream("object") << p->first;
-      f->dump_string("key", p->second);
-      f->close_section();
-    }
-    f->close_section();
-  }
-  static std::list<pg_ls_response_t> generate_test_instances() {
-    std::list<pg_ls_response_t> o;
-    o.emplace_back();
-    o.emplace_back();
-    o.back().handle = hobject_t(object_t("hi"), "key", 1, 2, -1, "");
-    o.back().entries.push_back(std::make_pair(object_t("one"), std::string()));
-    o.back().entries.push_back(std::make_pair(object_t("two"), std::string("twokey")));
-    return o;
-  }
+  void encode(ceph::buffer::list& bl) const;
+  void decode(ceph::buffer::list::const_iterator& bl);
+  void dump(ceph::Formatter *f) const;
+  static std::list<pg_ls_response_t> generate_test_instances();
 };
 
 WRITE_CLASS_ENCODER(pg_ls_response_t)
@@ -5724,6 +5483,8 @@ WRITE_CLASS_ENCODER(object_copy_cursor_t)
  * the copy request). The client then looks into the attrs, data, and/or omap
  * based on the contents of the cursor.
  */
+struct watch_info_t;
+
 struct object_copy_data_t {
   enum {
     FLAG_DATA_DIGEST = 1<<0,
@@ -5753,12 +5514,15 @@ struct object_copy_data_t {
   uint64_t truncate_seq;
   uint64_t truncate_size;
 
+  std::map<std::pair<uint64_t, entity_name_t>, watch_info_t> watchers;
+
 public:
   object_copy_data_t() :
     size((uint64_t)-1), data_digest(-1),
     omap_digest(-1), flags(0),
     truncate_seq(0),
-    truncate_size(0) {}
+    truncate_size(0),
+    watchers() {}
 
   static std::list<object_copy_data_t> generate_test_instances();
   void encode(ceph::buffer::list& bl, uint64_t features) const;
@@ -5825,14 +5589,7 @@ class ObjectExtent {
     oid(o), objectno(ono), offset(off), length(l), truncate_size(ts) { }
 };
 
-inline std::ostream& operator<<(std::ostream& out, const ObjectExtent &ex)
-{
-  return out << "extent(" 
-             << ex.oid << " (" << ex.objectno << ") in " << ex.oloc
-             << " " << ex.offset << "~" << ex.length
-	     << " -> " << ex.buffer_extents
-             << ")";
-}
+std::ostream& operator<<(std::ostream& out, const ObjectExtent &ex);
 
 
 // ---------------------------------------
@@ -5994,17 +5751,7 @@ public:
 };
 WRITE_CLASS_ENCODER(OSDSuperblock)
 
-inline std::ostream& operator<<(std::ostream& out, const OSDSuperblock& sb)
-{
-  return out << "sb(" << sb.cluster_fsid
-             << " osd." << sb.whoami
-	     << " " << sb.osd_fsid
-             << " e" << sb.current_epoch
-             << " maps " << sb.get_maps()
-	     << " lci=[" << sb.mounted << "," << sb.clean_thru << "]"
-             << " tlb=" << sb.cluster_osdmap_trim_lower_bound
-             << ")";
-}
+std::ostream& operator<<(std::ostream& out, const OSDSuperblock& sb);
 
 
 // -------
@@ -6042,32 +5789,15 @@ struct SnapSet {
   void dump(ceph::Formatter *f) const;
   static std::list<SnapSet> generate_test_instances();
 
-  SnapContext get_ssc_as_of(snapid_t as_of) const {
-    SnapContext out;
-    out.seq = as_of;
-    for (auto p = clone_snaps.rbegin();
-	 p != clone_snaps.rend();
-	 ++p) {
-      for (auto snap : p->second) {
-	if (snap <= as_of) {
-	  out.snaps.push_back(snap);
-	}
-      }
-    }
-    return out;
-  }
-
+  SnapContext get_ssc_as_of(snapid_t as_of) const;
 };
 WRITE_CLASS_ENCODER(SnapSet)
 
 std::ostream& operator<<(std::ostream& out, const SnapSet& cs);
 
-inline static const bool should_whiteout(
+bool should_whiteout(
   const SnapSet &ss,
-  const SnapContext &client_snapc) {
-  return !ss.clones.empty() ||
-    (!client_snapc.snaps.empty() && client_snapc.snaps[0] > ss.seq);
-}
+  const SnapContext &client_snapc);
 
 #define OI_ATTR "_"
 #define SS_ATTR "snapset"
@@ -6093,9 +5823,7 @@ static inline bool operator==(const watch_info_t& l, const watch_info_t& r) {
 	    && l.addr == r.addr;
 }
 
-static inline std::ostream& operator<<(std::ostream& out, const watch_info_t& w) {
-  return out << w.fmt_print();
-}
+std::ostream& operator<<(std::ostream& out, const watch_info_t& w);
 
 struct notify_info_t {
   uint64_t cookie;
@@ -6104,11 +5832,7 @@ struct notify_info_t {
   ceph::buffer::list bl;
 };
 
-static inline std::ostream& operator<<(std::ostream& out, const notify_info_t& n) {
-  return out << "notify(cookie " << n.cookie
-	     << " notify" << n.notify_id
-	     << " " << n.timeout << "s)";
-}
+std::ostream& operator<<(std::ostream& out, const notify_info_t& n);
 
 class object_ref_delta_t {
   std::map<hobject_t, int> ref_delta;
@@ -6772,50 +6496,10 @@ struct watch_item_t {
     : name(name), cookie(cookie), timeout_seconds(timeout),
     addr(addr) { }
 
-  void encode(ceph::buffer::list &bl, uint64_t features) const {
-    ENCODE_START(2, 1, bl);
-    encode(name, bl);
-    encode(cookie, bl);
-    encode(timeout_seconds, bl);
-    encode(addr, bl, features);
-    ENCODE_FINISH(bl);
-  }
-  void decode(ceph::buffer::list::const_iterator &bl) {
-    DECODE_START(2, bl);
-    decode(name, bl);
-    decode(cookie, bl);
-    decode(timeout_seconds, bl);
-    if (struct_v >= 2) {
-      decode(addr, bl);
-    }
-    DECODE_FINISH(bl);
-  }
-  void dump(ceph::Formatter *f) const {
-    f->dump_stream("watcher") << name;
-    f->dump_int("cookie", cookie);
-    f->dump_int("timeout", timeout_seconds);
-    f->open_object_section("addr");
-    addr.dump(f);
-    f->close_section();
-  }
-  static std::list<watch_item_t> generate_test_instances() {
-    std::list<watch_item_t> o;
-    entity_addr_t ea;
-    ea.set_type(entity_addr_t::TYPE_LEGACY);
-    ea.set_nonce(1000);
-    ea.set_family(AF_INET);
-    ea.set_in4_quad(0, 127);
-    ea.set_in4_quad(1, 0);
-    ea.set_in4_quad(2, 0);
-    ea.set_in4_quad(3, 1);
-    ea.set_port(1024);
-    o.push_back(watch_item_t(entity_name_t(entity_name_t::TYPE_CLIENT, 1), 10, 30, ea));
-    ea.set_nonce(1001);
-    ea.set_in4_quad(3, 2);
-    ea.set_port(1025);
-    o.push_back(watch_item_t(entity_name_t(entity_name_t::TYPE_CLIENT, 2), 20, 60, ea));
-    return o;
-  }
+  void encode(ceph::buffer::list &bl, uint64_t features) const;
+  void decode(ceph::buffer::list::const_iterator &bl);
+  void dump(ceph::Formatter *f) const;
+  static std::list<watch_item_t> generate_test_instances();
 };
 WRITE_CLASS_ENCODER_FEATURES(watch_item_t)
 
@@ -6831,38 +6515,42 @@ struct obj_watch_item_t {
 struct obj_list_watch_response_t {
   std::list<watch_item_t> entries;
 
-  void encode(ceph::buffer::list& bl, uint64_t features) const {
-    ENCODE_START(1, 1, bl);
-    encode(entries, bl, features);
-    ENCODE_FINISH(bl);
-  }
-  void decode(ceph::buffer::list::const_iterator& bl) {
-    DECODE_START(1, bl);
-    decode(entries, bl);
-    DECODE_FINISH(bl);
-  }
-  void dump(ceph::Formatter *f) const {
-    f->open_array_section("entries");
-    for (std::list<watch_item_t>::const_iterator p = entries.begin(); p != entries.end(); ++p) {
-      f->open_object_section("watch");
-      p->dump(f);
-      f->close_section();
-    }
-    f->close_section();
-  }
-  static std::list<obj_list_watch_response_t> generate_test_instances() {
-    std::list<obj_list_watch_response_t> o;
-    entity_addr_t ea;
-    o.emplace_back();
-    o.emplace_back();
-    std::list<watch_item_t> test_watchers = watch_item_t::generate_test_instances();
-    for (auto &e : test_watchers) {
-      o.back().entries.push_back(e);
-    }
-    return o;
-  }
+  void encode(ceph::buffer::list& bl, uint64_t features) const;
+  void decode(ceph::buffer::list::const_iterator& bl);
+  void dump(ceph::Formatter *f) const;
+  static std::list<obj_list_watch_response_t> generate_test_instances();
 };
 WRITE_CLASS_ENCODER_FEATURES(obj_list_watch_response_t)
+
+/**
+ * get internal versions response format
+ *
+ */
+struct internal_versions_v2_response_t {
+  std::map<shard_id_t, eversion_t> shard_versions;
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    encode(shard_versions, bl);
+    ENCODE_FINISH(bl);
+  }
+
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    decode(shard_versions, bl);
+    DECODE_FINISH(bl);
+  }
+
+  void dump(ceph::Formatter *f) const {
+    Formatter::ArraySection svs_section(*f, "shard_versions");
+    for (const auto& [key, value] : shard_versions) {
+      Formatter::ObjectSection sv_section(*f, "shard_version");
+      key.dump(f);
+      value.dump(f);
+    }
+  }
+};
+WRITE_CLASS_ENCODER(internal_versions_v2_response_t)
 
 struct clone_info {
   snapid_t cloneid;
@@ -6872,59 +6560,10 @@ struct clone_info {
 
   clone_info() : cloneid(CEPH_NOSNAP), size(0) {}
 
-  void encode(ceph::buffer::list& bl) const {
-    ENCODE_START(1, 1, bl);
-    encode(cloneid, bl);
-    encode(snaps, bl);
-    encode(overlap, bl);
-    encode(size, bl);
-    ENCODE_FINISH(bl);
-  }
-  void decode(ceph::buffer::list::const_iterator& bl) {
-    DECODE_START(1, bl);
-    decode(cloneid, bl);
-    decode(snaps, bl);
-    decode(overlap, bl);
-    decode(size, bl);
-    DECODE_FINISH(bl);
-  }
-  void dump(ceph::Formatter *f) const {
-    if (cloneid == CEPH_NOSNAP)
-      f->dump_string("cloneid", "HEAD");
-    else
-      f->dump_unsigned("cloneid", cloneid.val);
-    f->open_array_section("snapshots");
-    for (std::vector<snapid_t>::const_iterator p = snaps.begin(); p != snaps.end(); ++p) {
-      f->open_object_section("snap");
-      f->dump_unsigned("id", p->val);
-      f->close_section();
-    }
-    f->close_section();
-    f->open_array_section("overlaps");
-    for (std::vector< std::pair<uint64_t,uint64_t> >::const_iterator q = overlap.begin();
-          q != overlap.end(); ++q) {
-      f->open_object_section("overlap");
-      f->dump_unsigned("offset", q->first);
-      f->dump_unsigned("length", q->second);
-      f->close_section();
-    }
-    f->close_section();
-    f->dump_unsigned("size", size);
-  }
-  static std::list<clone_info> generate_test_instances() {
-    std::list<clone_info> o;
-    o.emplace_back();
-    o.emplace_back();
-    o.back().cloneid = 1;
-    o.back().snaps.push_back(1);
-    o.back().overlap.push_back(std::pair<uint64_t,uint64_t>(0,4096));
-    o.back().overlap.push_back(std::pair<uint64_t,uint64_t>(8192,4096));
-    o.back().size = 16384;
-    o.emplace_back();
-    o.back().cloneid = CEPH_NOSNAP;
-    o.back().size = 32768;
-    return o;
-  }
+  void encode(ceph::buffer::list& bl) const;
+  void decode(ceph::buffer::list::const_iterator& bl);
+  void dump(ceph::Formatter *f) const;
+  static std::list<clone_info> generate_test_instances();
 };
 WRITE_CLASS_ENCODER(clone_info)
 
@@ -6936,50 +6575,10 @@ struct obj_list_snap_response_t {
   std::vector<clone_info> clones;   // ascending
   snapid_t seq;
 
-  void encode(ceph::buffer::list& bl) const {
-    ENCODE_START(2, 1, bl);
-    encode(clones, bl);
-    encode(seq, bl);
-    ENCODE_FINISH(bl);
-  }
-  void decode(ceph::buffer::list::const_iterator& bl) {
-    DECODE_START(2, bl);
-    decode(clones, bl);
-    if (struct_v >= 2)
-      decode(seq, bl);
-    else
-      seq = CEPH_NOSNAP;
-    DECODE_FINISH(bl);
-  }
-  void dump(ceph::Formatter *f) const {
-    f->open_array_section("clones");
-    for (std::vector<clone_info>::const_iterator p = clones.begin(); p != clones.end(); ++p) {
-      f->open_object_section("clone");
-      p->dump(f);
-      f->close_section();
-    }
-    f->dump_unsigned("seq", seq);
-    f->close_section();
-  }
-  static std::list<obj_list_snap_response_t> generate_test_instances() {
-    std::list<obj_list_snap_response_t> o;
-    o.emplace_back();
-    o.emplace_back();
-    clone_info cl;
-    cl.cloneid = 1;
-    cl.snaps.push_back(1);
-    cl.overlap.push_back(std::pair<uint64_t,uint64_t>(0,4096));
-    cl.overlap.push_back(std::pair<uint64_t,uint64_t>(8192,4096));
-    cl.size = 16384;
-    o.back().clones.push_back(cl);
-    cl.cloneid = CEPH_NOSNAP;
-    cl.snaps.clear();
-    cl.overlap.clear();
-    cl.size = 32768;
-    o.back().clones.push_back(cl);
-    o.back().seq = 123;
-    return o;
-  }
+  void encode(ceph::buffer::list& bl) const;
+  void decode(ceph::buffer::list::const_iterator& bl);
+  void dump(ceph::Formatter *f) const;
+  static std::list<obj_list_snap_response_t> generate_test_instances();
 };
 
 WRITE_CLASS_ENCODER(obj_list_snap_response_t)
@@ -7026,76 +6625,13 @@ struct pool_pg_num_history_t {
   }
 
   /// prune history based on oldest osdmap epoch in the cluster
-  void prune(epoch_t oldest_epoch) {
-    auto i = deleted_pools.begin();
-    while (i != deleted_pools.end()) {
-      if (i->first >= oldest_epoch) {
-	break;
-      }
-      pg_nums.erase(i->second);
-      i = deleted_pools.erase(i);
-    }
-    for (auto& j : pg_nums) {
-      auto k = j.second.lower_bound(oldest_epoch);
-      // keep this and the entry before it (just to be paranoid)
-      if (k != j.second.begin()) {
-	--k;
-	j.second.erase(j.second.begin(), k);
-      }
-    }
-  }
+  void prune(epoch_t oldest_epoch);
 
-  void encode(ceph::buffer::list& bl) const {
-    ENCODE_START(1, 1, bl);
-    encode(epoch, bl);
-    encode(pg_nums, bl);
-    encode(deleted_pools, bl);
-    ENCODE_FINISH(bl);
-  }
-  void decode(ceph::buffer::list::const_iterator& p) {
-    DECODE_START(1, p);
-    decode(epoch, p);
-    decode(pg_nums, p);
-    decode(deleted_pools, p);
-    DECODE_FINISH(p);
-  }
-  void dump(ceph::Formatter *f) const {
-    f->dump_unsigned("epoch", epoch);
-    f->open_object_section("pools");
-    for (auto& i : pg_nums) {
-      f->open_object_section("pool");
-      f->dump_unsigned("pool_id", i.first);
-      f->open_array_section("changes");
-      for (auto& j : i.second) {
-	f->open_object_section("change");
-	f->dump_unsigned("epoch", j.first);
-	f->dump_unsigned("pg_num", j.second);
-	f->close_section();
-      }
-      f->close_section();
-      f->close_section();
-    }
-    f->close_section();
-    f->open_array_section("deleted_pools");
-    for (auto& i : deleted_pools) {
-      f->open_object_section("deletion");
-      f->dump_unsigned("pool_id", i.second);
-      f->dump_unsigned("epoch", i.first);
-      f->close_section();
-    }
-    f->close_section();
-  }
-  static std::list<pool_pg_num_history_t> generate_test_instances() {
-    std::list<pool_pg_num_history_t> ls;
-    ls.emplace_back();
-    return ls;
-  }
-  friend std::ostream& operator<<(std::ostream& out, const pool_pg_num_history_t& h) {
-    return out << "pg_num_history(e" << h.epoch
-	       << " pg_nums " << h.pg_nums
-	       << " deleted_pools " << h.deleted_pools
-	       << ")";
-  }
+  void encode(ceph::buffer::list& bl) const;
+  void decode(ceph::buffer::list::const_iterator& p);
+  void dump(ceph::Formatter *f) const;
+  static std::list<pool_pg_num_history_t> generate_test_instances();
+  friend std::ostream& operator<<(std::ostream& out, const pool_pg_num_history_t& h);
 };
 WRITE_CLASS_ENCODER(pool_pg_num_history_t)
 
@@ -7198,4 +6734,33 @@ std::string_view get_op_queue_type_name(const op_queue_type_t &q);
 std::optional<op_queue_type_t> get_op_queue_type_by_name(
   const std::string_view &s);
 
+#ifdef WITH_CRIMSON
+#include <fmt/format.h>
+
+namespace fmt {
+
+template <>
+struct formatter<scrub_level_t> {
+  constexpr auto parse(format_parse_context& ctx) {
+    return ctx.begin();
+  }
+
+  template <typename FormatContext>
+  auto format(scrub_level_t level,
+              FormatContext& ctx) const {
+    using T = scrub_level_t;
+
+    switch (level) {
+      case T::shallow:
+        return format_to(ctx.out(), "shallow");
+      case T::deep:
+        return format_to(ctx.out(), "deep");
+    }
+
+    return format_to(ctx.out(), "unknown");
+  }
+};
+
+} // namespace fmt
+#endif
 #endif

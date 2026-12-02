@@ -1,6 +1,7 @@
-from typing import Dict, List
+from typing import Dict, List, Pattern, Tuple
 from textwrap import dedent
 import json
+import re
 import urllib.parse
 import yaml
 import pytest
@@ -8,8 +9,9 @@ from unittest.mock import Mock, patch, ANY, MagicMock
 
 from cephadm.serve import CephadmServe
 from cephadm.services.service_registry import service_registry
-from cephadm.services.cephadmservice import CephadmDaemonDeploySpec
+from cephadm.services.cephadmservice import CephadmDaemonDeploySpec, DaemonDeployContext, _get_dashboard_server_addr
 from cephadm.services.monitoring import AlertmanagerService, PrometheusService
+from cephadm.services.service_discovery import SD_USERNAME_KEY, SD_PASSWORD_KEY
 from cephadm.services.smb import SMBSpec
 from cephadm.module import CephadmOrchestrator
 from ceph.deployment.service_spec import (
@@ -163,7 +165,7 @@ class TestMonitoring:
     @patch("cephadm.serve.CephadmServe._run_cephadm")
     @patch("socket.getfqdn")
     @patch("cephadm.module.CephadmOrchestrator.get_mgr_ip", lambda _: '::1')
-    @patch("cephadm.services.monitoring.password_hash", lambda password: 'alertmanager_password_hash')
+    @patch("cephadm.services.monitoring.alertmanager.password_hash", lambda password: 'alertmanager_password_hash')
     @patch('cephadm.cert_mgr.CertMgr.get_root_ca', lambda instance: 'cephadm_root_cert')
     @patch("cephadm.services.cephadmservice.CephadmService.get_certificates",
            lambda instance, dspec, ips=None, fqdns=None: TLSCredentials('mycert', 'mykey'))
@@ -278,7 +280,7 @@ class TestMonitoring:
     @patch("cephadm.serve.CephadmServe._run_cephadm")
     @patch("socket.getfqdn")
     @patch("cephadm.module.CephadmOrchestrator.get_mgr_ip", lambda _: '::1')
-    @patch("cephadm.services.monitoring.password_hash", lambda password: 'alertmanager_password_hash')
+    @patch("cephadm.services.monitoring.alertmanager.password_hash", lambda password: 'alertmanager_password_hash')
     @patch('cephadm.cert_mgr.CertMgr.get_root_ca', lambda instance: 'cephadm_root_cert')
     @patch("cephadm.services.cephadmservice.CephadmService.get_certificates",
            lambda instance, dspec, ips=None, fqdns=None: TLSCredentials('mycert', 'mykey'))
@@ -384,7 +386,7 @@ class TestMonitoring:
     @patch("cephadm.serve.CephadmServe._run_cephadm")
     @patch("socket.getfqdn")
     @patch("cephadm.module.CephadmOrchestrator.get_mgr_ip", lambda _: '::1')
-    @patch("cephadm.services.monitoring.password_hash", lambda password: 'alertmanager_password_hash')
+    @patch("cephadm.services.monitoring.alertmanager.password_hash", lambda password: 'alertmanager_password_hash')
     @patch('cephadm.cert_mgr.CertMgr.get_root_ca', lambda instance: 'cephadm_root_cert')
     @patch('cephadm.cert_mgr.CertMgr.generate_cert', lambda instance, fqdn, ip: ('mycert', 'mykey'))
     def test_alertmanager_config_custom_webhook_urls(
@@ -491,7 +493,7 @@ class TestMonitoring:
     @patch('cephadm.cert_mgr.CertMgr.get_root_ca', lambda instance: 'cephadm_root_cert')
     @patch("cephadm.services.cephadmservice.CephadmService.get_certificates",
            lambda instance, dspec, ips=None, fqdns=None: TLSCredentials('mycert', 'mykey'))
-    @patch('cephadm.services.cephadmservice.CephExporterService.get_keyring_with_caps', Mock(return_value='[client.ceph-exporter.test]\nkey = fake-secret\n'))
+    @patch('cephadm.services.ceph_exporter.CephExporterService.get_keyring_with_caps', Mock(return_value='[client.ceph-exporter.test]\nkey = fake-secret\n'))
     def test_ceph_exporter_config_security_enabled(self, _get_fqdn, _run_cephadm, cephadm_module: CephadmOrchestrator):
         _run_cephadm.side_effect = async_side_effect(('{}', '', 0))
 
@@ -652,6 +654,9 @@ class TestMonitoring:
                     'if0': ['1.2.3.1']
                 },
             })
+            cephadm_module.mock_store_set('_ceph_get', 'osd_map', {
+                'pools': [{'pool': 1, 'pool_name': pool, 'type': 1}]
+            })
             with with_service(cephadm_module, MonitoringSpec('node-exporter')) as _, \
                     with_service(cephadm_module, CephExporterSpec('ceph-exporter')) as _, \
                     with_service(cephadm_module, s) as _, \
@@ -787,10 +792,43 @@ class TestMonitoring:
                     error_ok=True,
                 )
 
+    @patch("cephadm.serve.CephadmServe._run_cephadm")
+    @patch("cephadm.module.CephadmOrchestrator._get_mgr_ips", lambda _: ['::1'])
+    @patch("cephadm.services.monitoring.prometheus.password_hash", lambda password: 'prometheus_password_hash')
+    @patch('cephadm.cert_mgr.CertMgr.get_root_ca', lambda instance: 'cephadm_root_cert')
+    @patch("cephadm.services.cephadmservice.CephadmService.get_certificates",
+           lambda instance, dspec, ips=None, fqdns=None, ca_cert_required=False: TLSCredentials('mycert', 'mykey'))
+    def test_prometheus_sd_credentials_on_security_enabled(self, _run_cephadm, cephadm_module: CephadmOrchestrator):
+        """Security enabled at runtime: prometheus gets the stored service
+        discovery credentials, which the service discovery server accepts,
+        without depending on the server having restarted with auth."""
+        _run_cephadm.side_effect = async_side_effect(('{}', '', 0))
+        with with_host(cephadm_module, 'test'):
+            cephadm_module.secure_monitoring_stack = True
+            sd = cephadm_module.http_server.service_discovery
+            with with_service(cephadm_module, MonitoringSpec('node-exporter')) as _, \
+                    with_service(cephadm_module, PrometheusSpec('prometheus')) as _:
+                prom_yml = None
+                for call in _run_cephadm.call_args_list:
+                    stdin = call.kwargs.get('stdin')
+                    if stdin:
+                        files = json.loads(stdin).get('config_blobs', {}).get('files', {})
+                        prom_yml = files.get('prometheus.yml', prom_yml)
+                assert prom_yml is not None, 'prometheus was not deployed'
+                sd_configs = [sd_cfg for job in yaml.safe_load(prom_yml)['scrape_configs']
+                              for sd_cfg in job.get('http_sd_configs', [])]
+                assert sd_configs
+                username = cephadm_module.get_store(SD_USERNAME_KEY)
+                password = cephadm_module.get_store(SD_PASSWORD_KEY)
+                assert username and password
+                for sd_cfg in sd_configs:
+                    assert sd_cfg['basic_auth'] == {'username': username, 'password': password}
+                assert sd.validate_password('localhost', username, password)
+
     @patch("cephadm.module.CephadmOrchestrator.get_unique_name")
     @patch("cephadm.serve.CephadmServe._run_cephadm")
     @patch("cephadm.module.CephadmOrchestrator._get_mgr_ips", lambda _: ['::1'])
-    @patch("cephadm.services.monitoring.password_hash", lambda password: 'prometheus_password_hash')
+    @patch("cephadm.services.monitoring.prometheus.password_hash", lambda password: 'prometheus_password_hash')
     @patch('cephadm.cert_mgr.CertMgr.get_root_ca', lambda instance: 'cephadm_root_cert')
     @patch("cephadm.services.cephadmservice.CephadmService.get_certificates",
            lambda instance, dspec, ips=None, fqdns=None, ca_cert_required=False: TLSCredentials('mycert', 'mykey'))
@@ -808,13 +846,16 @@ class TestMonitoring:
             cephadm_module.set_store(PrometheusService.PASS_CFG_KEY, 'prometheus_plain_password')
             cephadm_module.set_store(AlertmanagerService.USER_CFG_KEY, 'alertmanager_user')
             cephadm_module.set_store(AlertmanagerService.PASS_CFG_KEY, 'alertmanager_plain_password')
-            cephadm_module.http_server.service_discovery.username = 'sd_user'
-            cephadm_module.http_server.service_discovery.password = 'sd_password'
+            cephadm_module.set_store(SD_USERNAME_KEY, 'sd_user')
+            cephadm_module.set_store(SD_PASSWORD_KEY, 'sd_password')
             # host "test" needs to have networks for keepalive to be placed
             cephadm_module.cache.update_host_networks('test', {
                 '1.2.3.0/24': {
                     'if0': ['1.2.3.1']
                 },
+            })
+            cephadm_module.mock_store_set('_ceph_get', 'osd_map', {
+                'pools': [{'pool': 1, 'pool_name': pool, 'type': 1}]
             })
             with with_service(cephadm_module, MonitoringSpec('node-exporter')) as _, \
                     with_service(cephadm_module, smb_spec) as _, \
@@ -1189,6 +1230,296 @@ class TestMonitoring:
                     use_current_daemon_image=False,
                 )
 
+    @patch("cephadm.serve.CephadmServe._run_cephadm")
+    def test_alloy_ceph_component_config(self, _run_cephadm, cephadm_module: CephadmOrchestrator):
+        _run_cephadm.side_effect = async_side_effect(('{}', '', 0))
+
+        with with_host(cephadm_module, 'test'):
+            with with_service(cephadm_module, MonitoringSpec('alloy')):
+                daemon_spec = CephadmDaemonDeploySpec('test', 'daemon', 'alloy')
+                config, _ = service_registry.get_service('alloy').generate_config(
+                    DaemonDeployContext(daemon_spec, MonitoringSpec('alloy')))
+                alloy_cfg = config['files']['config.alloy']
+
+                assert 'loki.relabel "ceph_component"' in alloy_cfg
+                assert 'forward_to = [loki.process.remove_timestamp.receiver]' in alloy_cfg
+                # ceph-client.<id>.log - rgw, rbd-mirror, cephfs-mirror, nfs, ceph-exporter
+                assert (
+                    r'.*/ceph-client\\.(rgw|rbd-mirror|cephfs-mirror|nfs|ceph-exporter)\\.[^/]+\\.log'
+                    in alloy_cfg
+                )
+                # ceph-<type>.<id>.log - osd, mon, mgr, mds
+                assert r'.*/ceph-(osd|mon|mgr|mds)\\.[^/]+\\.log' in alloy_cfg
+                # ceph.log (cluster log)
+                assert r'.*/ceph\\.log$' in alloy_cfg
+                assert 'replacement   = "cluster"' in alloy_cfg
+
+    @staticmethod
+    def _alloy_timestamp_regexes(alloy_cfg: str) -> Tuple[Pattern, Pattern]:
+        """Extract and compile stage.regex / stage.replace timestamp expressions.
+
+        Alloy config stores River string escapes (e.g. ``\\\\d``); unescape once so
+        Python ``re`` sees the same pattern Alloy's regex engine would.
+        """
+        expressions = re.findall(r'expression\s*=\s*"([^"]+)"', alloy_cfg)
+        capture = next((e for e in expressions if '(?P<ts>' in e), None)
+        replace = next(
+            (e for e in expressions if '(?P<ts>' not in e and e.startswith('^(')),
+            None,
+        )
+        assert capture is not None, 'stage.regex timestamp capture expression not found'
+        assert replace is not None, 'stage.replace timestamp strip expression not found'
+        capture_pat = capture.encode('utf-8').decode('unicode_escape')
+        replace_pat = replace.encode('utf-8').decode('unicode_escape')
+        return re.compile(capture_pat), re.compile(replace_pat)
+
+    @patch("cephadm.serve.CephadmServe._run_cephadm")
+    def test_alloy_remove_timestamp_config(self, _run_cephadm, cephadm_module: CephadmOrchestrator):
+        _run_cephadm.side_effect = async_side_effect(('{}', '', 0))
+
+        with with_host(cephadm_module, 'test'):
+            with with_service(cephadm_module, MonitoringSpec('alloy')):
+                daemon_spec = CephadmDaemonDeploySpec('test', 'daemon', 'alloy')
+                config, _ = service_registry.get_service('alloy').generate_config(
+                    DaemonDeployContext(daemon_spec, MonitoringSpec('alloy')))
+                alloy_cfg = config['files']['config.alloy']
+
+                assert 'loki.process "remove_timestamp"' in alloy_cfg
+                assert 'forward_to = [loki.write.default.receiver]' in alloy_cfg
+                assert 'stage.regex' in alloy_cfg
+                assert 'stage.timestamp' in alloy_cfg
+                assert 'source            = "ts"' in alloy_cfg
+                assert 'format            = "2006-01-02T15:04:05.999999-0700"' in alloy_cfg
+                assert 'action_on_failure = "skip"' in alloy_cfg
+                assert 'stage.replace' in alloy_cfg
+                # Capture (named group) + strip expressions for Ceph / ISO-like timestamps
+                assert (
+                    r'^(?P<ts>\\d{4}-\\d{2}-\\d{2}[T ]\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?(?:Z|[+-]\\d{4})?)\\s+'
+                    in alloy_cfg
+                )
+                assert (
+                    r'^(\\d{4}-\\d{2}-\\d{2}[T ]\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?(?:Z|[+-]\\d{4})?)\\s+'
+                    in alloy_cfg
+                )
+
+    @patch("cephadm.serve.CephadmServe._run_cephadm")
+    def test_alloy_timestamp_capture_regex(self, _run_cephadm, cephadm_module: CephadmOrchestrator):
+        """stage.regex must extract the leading timestamp into the 'ts' group."""
+        _run_cephadm.side_effect = async_side_effect(('{}', '', 0))
+
+        with with_host(cephadm_module, 'test'):
+            with with_service(cephadm_module, MonitoringSpec('alloy')):
+                daemon_spec = CephadmDaemonDeploySpec('test', 'daemon', 'alloy')
+                config, _ = service_registry.get_service('alloy').generate_config(
+                    DaemonDeployContext(daemon_spec, MonitoringSpec('alloy')))
+                capture_re, _ = self._alloy_timestamp_regexes(config['files']['config.alloy'])
+
+                positive_cases = [
+                    # Ceph daemon format
+                    (
+                        '2024-03-15T12:34:56.789012+0530 7f8a osd.0 some message',
+                        '2024-03-15T12:34:56.789012+0530',
+                    ),
+                    (
+                        '2024-03-15T12:34:56.789+0530 mon.a hello',
+                        '2024-03-15T12:34:56.789+0530',
+                    ),
+                    # Negative / western offsets
+                    (
+                        '2024-03-15T12:34:56.789012-0700 osd.0 west coast',
+                        '2024-03-15T12:34:56.789012-0700',
+                    ),
+                    (
+                        '2024-03-15T00:00:00.000000+0000 midnight utc',
+                        '2024-03-15T00:00:00.000000+0000',
+                    ),
+                    # ISO-like with T and Z
+                    (
+                        '2024-03-15T12:34:56.789012Z mgr.x started',
+                        '2024-03-15T12:34:56.789012Z',
+                    ),
+                    (
+                        '2024-03-15T12:34:56Z mgr.x started',
+                        '2024-03-15T12:34:56Z',
+                    ),
+                    # No timezone (optional offset group)
+                    (
+                        '2024-03-15T12:34:56.123456 plain ts msg',
+                        '2024-03-15T12:34:56.123456',
+                    ),
+                    # ISO-like with space separator
+                    (
+                        '2024-03-15 12:34:56.789012+0530 cluster msg',
+                        '2024-03-15 12:34:56.789012+0530',
+                    ),
+                    (
+                        '2024-03-15 12:34:56 cluster msg',
+                        '2024-03-15 12:34:56',
+                    ),
+                    # Whitespace after timestamp may be a tab
+                    (
+                        '2024-03-15T12:34:56Z\ttab-separated msg',
+                        '2024-03-15T12:34:56Z',
+                    ),
+                    # Multiple spaces after timestamp
+                    (
+                        '2024-03-15T12:34:56Z   multi space msg',
+                        '2024-03-15T12:34:56Z',
+                    ),
+                ]
+                for line, expected_ts in positive_cases:
+                    match = capture_re.match(line)
+                    assert match is not None, f'expected capture for: {line!r}'
+                    assert match.group('ts') == expected_ts
+
+                negative_cases = [
+                    '',  # empty
+                    'osd.0 no timestamp here',
+                    'debug not a timestamp line',
+                    # timestamp not at start
+                    'prefix 2024-03-15T12:34:56Z mid-line timestamp',
+                    # date only / incomplete time
+                    '2024-03-15 only-date',
+                    '2024-03-15T12:34 missing-seconds msg',
+                    # no whitespace after timestamp (\\s+ required)
+                    '2024-03-15T12:34:56Zno-space-after',
+                    '2024-03-15T12:34:56+0530no-space',
+                    # unsupported layouts
+                    '15/03/2024 12:34:56 slash-date msg',
+                    '2024-03-15T12:34:56+05:30 colon-offset msg',  # needs \\d{4}, not HH:MM
+                    '[2024-03-15T12:34:56Z] bracketed syslog msg',
+                    '1710502496 epoch seconds msg',
+                    # partial / malformed
+                    '2024-3-15T12:34:56Z unpadded-month',
+                    '24-03-15T12:34:56Z two-digit-year',
+                ]
+                for line in negative_cases:
+                    assert capture_re.match(line) is None, f'unexpected capture for: {line!r}'
+
+    @patch("cephadm.serve.CephadmServe._run_cephadm")
+    def test_alloy_timestamp_replace_regex(self, _run_cephadm, cephadm_module: CephadmOrchestrator):
+        """stage.replace must strip the leading timestamp from the message body."""
+        _run_cephadm.side_effect = async_side_effect(('{}', '', 0))
+
+        with with_host(cephadm_module, 'test'):
+            with with_service(cephadm_module, MonitoringSpec('alloy')):
+                daemon_spec = CephadmDaemonDeploySpec('test', 'daemon', 'alloy')
+                config, _ = service_registry.get_service('alloy').generate_config(
+                    DaemonDeployContext(daemon_spec, MonitoringSpec('alloy')))
+                _, replace_re = self._alloy_timestamp_regexes(config['files']['config.alloy'])
+
+                cases = [
+                    # Ceph daemon format
+                    (
+                        '2024-03-15T12:34:56.789012+0530 7f8a osd.0 some message',
+                        '7f8a osd.0 some message',
+                    ),
+                    (
+                        '2024-03-15T12:34:56.789+0530 mon.a hello',
+                        'mon.a hello',
+                    ),
+                    (
+                        '2024-03-15T12:34:56.789012-0700 osd.0 west coast',
+                        'osd.0 west coast',
+                    ),
+                    (
+                        '2024-03-15T00:00:00.000000+0000 midnight utc',
+                        'midnight utc',
+                    ),
+                    # ISO-like with T and Z
+                    (
+                        '2024-03-15T12:34:56.789012Z mgr.x started',
+                        'mgr.x started',
+                    ),
+                    (
+                        '2024-03-15T12:34:56Z mgr.x started',
+                        'mgr.x started',
+                    ),
+                    (
+                        '2024-03-15T12:34:56.123456 plain ts msg',
+                        'plain ts msg',
+                    ),
+                    # ISO-like with space separator
+                    (
+                        '2024-03-15 12:34:56.789012+0530 cluster msg',
+                        'cluster msg',
+                    ),
+                    (
+                        '2024-03-15 12:34:56 cluster msg',
+                        'cluster msg',
+                    ),
+                    # Whitespace edge cases
+                    (
+                        '2024-03-15T12:34:56Z\ttab-separated msg',
+                        'tab-separated msg',
+                    ),
+                    (
+                        '2024-03-15T12:34:56Z   multi space msg',
+                        'multi space msg',
+                    ),
+                    # Negative / non-matching → unchanged
+                    (
+                        '',
+                        '',
+                    ),
+                    (
+                        'osd.0 no timestamp here',
+                        'osd.0 no timestamp here',
+                    ),
+                    (
+                        'debug not a timestamp line',
+                        'debug not a timestamp line',
+                    ),
+                    (
+                        'prefix 2024-03-15T12:34:56Z mid-line timestamp',
+                        'prefix 2024-03-15T12:34:56Z mid-line timestamp',
+                    ),
+                    (
+                        '2024-03-15 only-date',
+                        '2024-03-15 only-date',
+                    ),
+                    (
+                        '2024-03-15T12:34 missing-seconds msg',
+                        '2024-03-15T12:34 missing-seconds msg',
+                    ),
+                    (
+                        '2024-03-15T12:34:56Zno-space-after',
+                        '2024-03-15T12:34:56Zno-space-after',
+                    ),
+                    (
+                        '2024-03-15T12:34:56+0530no-space',
+                        '2024-03-15T12:34:56+0530no-space',
+                    ),
+                    (
+                        '15/03/2024 12:34:56 slash-date msg',
+                        '15/03/2024 12:34:56 slash-date msg',
+                    ),
+                    (
+                        '2024-03-15T12:34:56+05:30 colon-offset msg',
+                        '2024-03-15T12:34:56+05:30 colon-offset msg',
+                    ),
+                    (
+                        '[2024-03-15T12:34:56Z] bracketed syslog msg',
+                        '[2024-03-15T12:34:56Z] bracketed syslog msg',
+                    ),
+                    (
+                        '1710502496 epoch seconds msg',
+                        '1710502496 epoch seconds msg',
+                    ),
+                    (
+                        '2024-3-15T12:34:56Z unpadded-month',
+                        '2024-3-15T12:34:56Z unpadded-month',
+                    ),
+                    (
+                        '24-03-15T12:34:56Z two-digit-year',
+                        '24-03-15T12:34:56Z two-digit-year',
+                    ),
+                ]
+                for line, expected in cases:
+                    assert replace_re.sub('', line, count=1) == expected, (
+                        f'line={line!r} expected={expected!r}'
+                    )
+
     @patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm('{}'))
     def test_post_remove_no_op_when_other_daemons_remain_on_same_host_host_scope(
             self, cephadm_module: CephadmOrchestrator):
@@ -1280,7 +1611,7 @@ class TestMonitoring:
                  basicAuthUser: admin
                  jsonData:
                     graphiteVersion: "1.1"
-                    tlsAuth: false
+                    tlsAuth: true
                     tlsAuthWithCACert: true
                     tlsSkipVerify: false
                  secureJsonData:
@@ -1448,7 +1779,7 @@ class TestMonitoring:
                  basicAuthUser: admin
                  jsonData:
                     graphiteVersion: "1.1"
-                    tlsAuth: false
+                    tlsAuth: true
                     tlsAuthWithCACert: true
                     tlsSkipVerify: false
                  secureJsonData:
@@ -1687,7 +2018,7 @@ class TestMonitoring:
             with with_service(cephadm_module, ServiceSpec('mgr')) as _, \
                     with_service(cephadm_module, GrafanaSpec(initial_admin_password='secure')):
                 out = service_registry.get_service('grafana').generate_config(
-                    CephadmDaemonDeploySpec('test', 'daemon', 'grafana'))
+                    DaemonDeployContext(CephadmDaemonDeploySpec('test', 'daemon', 'grafana')))
                 assert out == (
                     {
                         'files':
@@ -1787,7 +2118,7 @@ class TestMonitoring:
             with with_service(cephadm_module, ServiceSpec('mgr')) as _, \
                     with_service(cephadm_module, GrafanaSpec(anonymous_access=False, initial_admin_password='secure')):
                 out = service_registry.get_service('grafana').generate_config(
-                    CephadmDaemonDeploySpec('test', 'daemon', 'grafana'))
+                    DaemonDeployContext(CephadmDaemonDeploySpec('test', 'daemon', 'grafana')))
                 assert out == (
                     {
                         'files':
@@ -1845,6 +2176,104 @@ class TestMonitoring:
                                     '    options:\n'
                                     "      path: '/etc/grafana/provisioning/dashboards'"
                             }}, ['certificate_source: cephadm-signed', 'secure_monitoring_stack:False'])
+
+    @patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm('{}'))
+    @patch("cephadm.module.CephadmOrchestrator.get_mgr_ip", lambda _: '192.0.2.1')
+    def test_grafana_not_deployed_without_tls_credentials(self, cephadm_module: CephadmOrchestrator):
+        """With ssl enabled and no cert/key available, Grafana is not placed and
+        CEPHADM_DAEMON_PLACE_FAIL reports why."""
+        from orchestrator import OrchestratorError
+        from cephadm.tests.fixtures import wait
+
+        cephadm_module._init_cert_mgr()
+        with with_host(cephadm_module, 'test'):
+            with with_service(cephadm_module, ServiceSpec('mgr')) as _:
+                # applied directly: the reference provisioning warning is part of the apply output
+                wait(cephadm_module, cephadm_module.apply([GrafanaSpec(certificate_source='reference')]))
+                CephadmServe(cephadm_module)._apply_all_services()
+
+                assert cephadm_module.cache.get_daemons_by_service('grafana') == []
+                place_fail = cephadm_module.health_checks.get('CEPHADM_DAEMON_PLACE_FAIL')
+                assert place_fail is not None
+                assert any('Cannot get the TLS certificate/key needed to deploy Grafana on test' in d
+                           for d in place_fail['detail'])
+
+                with pytest.raises(OrchestratorError, match='certificate_source: reference'):
+                    service_registry.get_service('grafana').generate_config(
+                        DaemonDeployContext(CephadmDaemonDeploySpec('test', 'daemon', 'grafana')))
+
+    @pytest.mark.parametrize('cert_host', ['test', 'host_fqdn'])
+    @patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm('{}'))
+    @patch("cephadm.module.CephadmOrchestrator.get_mgr_ip", lambda _: '192.0.2.1')
+    def test_grafana_reference_cert_lookup_by_host_name_or_fqdn(self, cert_host, cephadm_module: CephadmOrchestrator):
+        """A reference certificate is found whether it was provisioned under the
+        orchestrator host name or under the host FQDN."""
+        from cephadm.tests.fixtures import wait
+
+        cephadm_module._init_cert_mgr()
+        with with_host(cephadm_module, 'test'):
+            assert cephadm_module.get_fqdn('test') == 'host_fqdn'
+            cephadm_module.cert_mgr.save_cert('grafana_ssl_cert', ceph_generated_cert, host=cert_host,
+                                              user_made=True, editable=True)
+            cephadm_module.cert_mgr.save_key('grafana_ssl_key', ceph_generated_key, host=cert_host,
+                                             user_made=True, editable=True)
+            with with_service(cephadm_module, ServiceSpec('mgr')) as _:
+                wait(cephadm_module, cephadm_module.apply([GrafanaSpec(certificate_source='reference')]))
+                config, _ = service_registry.get_service('grafana').generate_config(
+                    DaemonDeployContext(CephadmDaemonDeploySpec('test', 'daemon', 'grafana')))
+                assert config['files']['certs/cert_file'] == f'# generated by cephadm\n{ceph_generated_cert}'
+                assert config['files']['certs/cert_key'] == f'# generated by cephadm\n{ceph_generated_key}'
+
+    @patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm('{}'))
+    @patch("cephadm.module.CephadmOrchestrator.get_mgr_ip", lambda _: '192.0.2.1')
+    def test_grafana_reconfig_without_tls_credentials_keeps_running_daemon(self, cephadm_module: CephadmOrchestrator):
+        """Reconfiguring a running Grafana whose reference cert/key is no longer
+        available fails before anything is sent to the host, so the daemon keeps
+        its current configuration; the scheduled reconfig stays queued."""
+        from orchestrator import OrchestratorError
+        from cephadm.tests.fixtures import wait
+
+        cephadm_module._init_cert_mgr()
+        with with_host(cephadm_module, 'test'):
+            cephadm_module.cert_mgr.save_cert('grafana_ssl_cert', ceph_generated_cert, host='test',
+                                              user_made=True, editable=True)
+            cephadm_module.cert_mgr.save_key('grafana_ssl_key', ceph_generated_key, host='test',
+                                             user_made=True, editable=True)
+            with with_service(cephadm_module, ServiceSpec('mgr')) as _:
+                wait(cephadm_module, cephadm_module.apply([GrafanaSpec(certificate_source='reference')]))
+                CephadmServe(cephadm_module)._apply_all_services()
+                [dd] = cephadm_module.cache.get_daemons_by_service('grafana')
+
+                cephadm_module.cert_mgr.rm_key('grafana_ssl_key', host='test')
+
+                with patch('cephadm.serve.CephadmServe._create_daemon') as create_daemon:
+                    # direct reconfig
+                    with pytest.raises(OrchestratorError, match='Cannot get the TLS certificate/key'):
+                        cephadm_module._daemon_action(
+                            CephadmDaemonDeploySpec.from_daemon_description(dd), 'reconfig')
+                    # reconfig scheduled by 'orch reconfig' and run by the serve loop
+                    cephadm_module._schedule_daemon_action(dd.name(), 'reconfig')
+                    CephadmServe(cephadm_module)._check_daemons()
+                    create_daemon.assert_not_called()
+
+                assert cephadm_module.cache.get_scheduled_daemon_action('test', dd.name()) == 'reconfig'
+                assert cephadm_module.cache.get_daemons_by_service('grafana') == [dd]
+                # reported on the daemon, as 'orch ps' shows it
+                assert any(e.level == 'ERROR' and 'Cannot get the TLS certificate/key' in e.message
+                           for e in cephadm_module.events.get_for_daemon(dd.name()))
+
+    @patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm('{}'))
+    @patch("cephadm.module.CephadmOrchestrator.get_mgr_ip", lambda _: '192.0.2.1')
+    def test_grafana_deployed_without_tls_credentials_when_ssl_disabled(self, cephadm_module: CephadmOrchestrator):
+        """With ssl disabled, Grafana is configured without TLS credentials."""
+        cephadm_module._init_cert_mgr()
+        with with_host(cephadm_module, 'test'):
+            with with_service(cephadm_module, ServiceSpec('mgr')) as _, \
+                    with_service(cephadm_module, GrafanaSpec(ssl=False, protocol='http')):
+                config, _ = service_registry.get_service('grafana').generate_config(
+                    DaemonDeployContext(CephadmDaemonDeploySpec('test', 'daemon', 'grafana')))
+                assert 'protocol = http' in config['files']['grafana.ini']
+                assert config['files']['certs/cert_file'] == '# generated by cephadm\n'
 
     @patch("cephadm.serve.CephadmServe._run_cephadm")
     def test_monitoring_ports(self, _run_cephadm, cephadm_module: CephadmOrchestrator):
@@ -1924,7 +2353,7 @@ spec:
         }
         cephadm_module.spec_store['prometheus'].spec = PrometheusSpec('prometheus')
 
-        svc.generate_config(daemon_spec)
+        svc.generate_config(DaemonDeployContext(daemon_spec))
 
         cephadm_module.check_mon_command.assert_called_once_with({
             'prefix': 'config-key set',
@@ -1956,6 +2385,263 @@ spec:
         }
         cephadm_module.spec_store['prometheus'].spec = PrometheusSpec('prometheus')
 
-        svc.generate_config(daemon_spec)
+        svc.generate_config(DaemonDeployContext(daemon_spec))
 
         cephadm_module.check_mon_command.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "server_addr,expected",
+        [
+            ('192.168.200.100', '192.168.200.100'),
+            ('::', 'host1.example.com'),
+            ('0.0.0.0', 'host1.example.com'),
+            (None, 'host1.example.com'),
+            ('', 'host1.example.com'),
+        ],
+    )
+    def test_get_dashboard_server_addr(self, server_addr, expected):
+        svc = Mock()
+        svc.mgr._ceph_get_module_option.return_value = server_addr
+        svc.mgr.get_fqdn.return_value = 'host1.example.com'
+        assert _get_dashboard_server_addr(svc, 'mgr.host1.abcdef', 'host1') == expected
+
+    @patch("cephadm.serve.CephadmServe._run_cephadm")
+    @patch("mgr_module.MgrModule.get")
+    @patch("socket.getfqdn")
+    def test_pushgateway_config_without_mgmt_gw(
+        self,
+        mock_getfqdn,
+        mock_get,
+        _run_cephadm,
+        cephadm_module: CephadmOrchestrator,
+    ):
+        _run_cephadm.side_effect = async_side_effect(("{}", "", 0))
+        mock_getfqdn.return_value = 'host1.test'
+
+        with with_host(cephadm_module, "test"):
+            with with_service(cephadm_module, MonitoringSpec('pushgateway')):
+                _run_cephadm.assert_called_with(
+                    'test',
+                    ANY,
+                    ['_orch', 'deploy'],
+                    [],
+                    stdin=ANY,
+                    error_ok=True,
+                    use_current_daemon_image=False,
+                )
+                last_call = _run_cephadm.call_args
+                deploy_data = json.loads(last_call.kwargs.get('stdin', last_call[1][4] if len(last_call[1]) > 4 else '{}'))
+                assert deploy_data['name'].startswith('pushgateway.test')
+                assert deploy_data['params']['tcp_ports'] == [9091]
+                assert deploy_data['meta']['service_name'] == 'pushgateway'
+                assert deploy_data['meta']['ports'] == [9091]
+                assert deploy_data['config_blobs'] == {}
+
+    @patch("cephadm.services.cephadmservice.CephadmService.get_certificates",
+           lambda instance, dspec, ips=None, fqdns=None: TLSCredentials(ceph_generated_cert, ceph_generated_key))
+    @patch('cephadm.cert_mgr.CertMgr.get_root_ca', lambda instance: cephadm_root_ca)
+    @patch("cephadm.serve.CephadmServe._run_cephadm")
+    @patch("socket.getfqdn")
+    def test_pushgateway_config_with_mgmt_gw(
+        self,
+        mock_getfqdn,
+        _run_cephadm,
+        cephadm_module: CephadmOrchestrator,
+    ):
+        _run_cephadm.side_effect = async_side_effect(("{}", "", 0))
+        mock_getfqdn.return_value = 'host1.test'
+
+        y = dedent("""
+        tls_server_config:
+          cert_file: pushgateway.crt
+          key_file: pushgateway.key
+          client_auth_type: RequireAndVerifyClientCert
+          client_ca_file: root_cert.pem
+        """).lstrip()
+
+        with with_host(cephadm_module, "test"):
+            with with_service(cephadm_module, MgmtGatewaySpec("mgmt-gateway")) as _, \
+                 with_service(cephadm_module, MonitoringSpec('pushgateway')):
+                _run_cephadm.assert_called_with(
+                    'test',
+                    ANY,
+                    ['_orch', 'deploy'],
+                    [],
+                    stdin=ANY,
+                    error_ok=True,
+                    use_current_daemon_image=False,
+                )
+                last_call = _run_cephadm.call_args
+                deploy_data = json.loads(last_call.kwargs.get('stdin', last_call[1][4] if len(last_call[1]) > 4 else '{}'))
+                assert deploy_data['name'].startswith('pushgateway.test')
+                assert deploy_data['params']['tcp_ports'] == [9091]
+                assert deploy_data['meta']['service_name'] == 'pushgateway'
+                assert deploy_data['meta']['ports'] == [9091]
+                config_blobs = deploy_data['config_blobs']
+                assert config_blobs['files']['web.yml'] == y
+                assert config_blobs['files']['root_cert.pem'] == cephadm_root_ca
+                assert config_blobs['files']['pushgateway.crt'] == ceph_generated_cert
+                assert config_blobs['files']['pushgateway.key'] == ceph_generated_key
+                assert config_blobs['web_config'] == '/etc/pushgateway/web.yml'
+
+
+def _dependency_test_mgr():
+    mgr = MagicMock()
+    mgr.cache = MagicMock()
+    mgr.service_discovery_port = 8765
+    mgr.secure_monitoring_stack = False
+    mgr._get_security_config.return_value = (False, False, False)
+    mgr._get_prometheus_credentials.return_value = (None, None)
+    mgr._get_alertmanager_credentials.return_value = (None, None)
+    return mgr
+
+
+def _dependency_test_daemon(name):
+    daemon = MagicMock()
+    daemon.name.return_value = name
+    return daemon
+
+
+def test_ceph_exporter_get_dependencies():
+    from cephadm.services.ceph_exporter import CephExporterService
+
+    mgr = _dependency_test_mgr()
+    mgr.secure_monitoring_stack = True
+    mgr.cache.get_daemons_by_types.return_value = ['mgmt-gateway.gw1']
+
+    assert CephExporterService.get_dependencies(mgr) == [
+        'mgmt-gateway.gw1',
+        'secure_monitoring_stack:True',
+    ]
+
+
+def test_grafana_get_dependencies():
+    from cephadm import utils
+    from cephadm.services.monitoring import GrafanaService
+
+    mgr = _dependency_test_mgr()
+    mgr.secure_monitoring_stack = True
+    mgr._get_security_config.return_value = (True, True, True)
+    mgr._get_prometheus_credentials.return_value = ('prom-user', 'prom-pass')
+
+    def by_service(service_name):
+        return {
+            'prometheus': [_dependency_test_daemon('prometheus.a')],
+            'loki': [_dependency_test_daemon('loki.a')],
+            'mgmt-gateway': [_dependency_test_daemon('mgmt-gateway.a')],
+            'oauth2-proxy': [_dependency_test_daemon('oauth2-proxy.a')],
+        }.get(service_name, [])
+
+    mgr.cache.get_daemons_by_service.side_effect = by_service
+
+    assert GrafanaService.get_dependencies(mgr) == sorted([
+        'secure_monitoring_stack:True',
+        f'cred:{utils.config_hash("prom-userprom-pass")}',
+        'prometheus.a',
+        'loki.a',
+        'mgmt-gateway.a',
+        'oauth2-proxy.a',
+    ])
+
+
+def test_alertmanager_get_dependencies():
+    from cephadm import utils
+
+    mgr = _dependency_test_mgr()
+    mgr.secure_monitoring_stack = True
+    mgr._get_security_config.return_value = (True, False, False)
+    mgr._get_alertmanager_credentials.return_value = ('alert-user', 'alert-pass')
+
+    def by_types(types):
+        if types == ['alertmanager', 'snmp-gateway', 'mgmt-gateway', 'oauth2-proxy']:
+            return ['alertmanager.a', 'snmp-gateway.a', 'oauth2-proxy.a']
+        if types == ['mgr']:
+            return ['mgr.a']
+        return []
+
+    mgr.cache.get_daemons_by_types.side_effect = by_types
+
+    assert AlertmanagerService.get_dependencies(mgr) == sorted([
+        'secure_monitoring_stack:True',
+        f'cred:{utils.config_hash("alert-useralert-pass")}',
+        'alertmanager.a',
+        'snmp-gateway.a',
+        'oauth2-proxy.a',
+        'mgr.a',
+    ])
+
+
+def test_prometheus_get_dependencies():
+    from cephadm import utils
+
+    mgr = _dependency_test_mgr()
+    mgr.secure_monitoring_stack = True
+    mgr._get_security_config.return_value = (True, False, False)
+    mgr._get_prometheus_credentials.return_value = ('prom-user', 'prom-pass')
+    mgr._get_alertmanager_credentials.return_value = ('alert-user', 'alert-pass')
+    mgr.cache.get_daemons_by_service.side_effect = (
+        lambda service_name: ['alertmanager.a'] if service_name == 'alertmanager' else []
+    )
+    mgr.cache.get_daemons_by_type.side_effect = (
+        lambda service_name: ['oauth2-proxy.a'] if service_name == 'oauth2-proxy' else []
+    )
+    mgr.cache.get_daemons_by_types.side_effect = (
+        lambda types: ['mgr.a'] if types == ['mgr'] else []
+    )
+    spec = PrometheusSpec(
+        'prometheus',
+        remote_write_url='https://remote.example/api/v1/write',
+        remote_write_allowed_metrics=['ceph_health_status'],
+    )
+
+    with patch.object(
+        service_registry,
+        'get_services_requiring_monitoring',
+        return_value=['alertmanager', 'node-exporter'],
+    ):
+        deps = PrometheusService.get_dependencies(mgr, spec, 'prometheus')
+
+    assert deps == sorted([
+        '8765',
+        'secure_monitoring_stack:True',
+        f'prom-cred:{utils.config_hash("prom-userprom-pass")}',
+        f'alert-cred:{utils.config_hash("alert-useralert-pass")}',
+        'alertmanager_configured:True',
+        'node-exporter_configured:False',
+        'mgmt-gateway_configured:False',
+        'oauth2-proxy_configured:True',
+        'mgr.a',
+        'remote_write_url:https://remote.example/api/v1/write',
+        "remote_write_metrics:['ceph_health_status']",
+    ])
+
+
+def test_node_exporter_get_dependencies():
+    from cephadm.services.monitoring import NodeExporterService
+
+    mgr = _dependency_test_mgr()
+    mgr.secure_monitoring_stack = True
+    mgr.cache.get_daemons_by_types.return_value = ['mgmt-gateway.a']
+
+    assert NodeExporterService.get_dependencies(mgr) == [
+        'mgmt-gateway.a',
+        'secure_monitoring_stack:True',
+    ]
+
+
+def test_alloy_get_dependencies():
+    from cephadm.services.monitoring import AlloyService
+
+    mgr = _dependency_test_mgr()
+    mgr.cache.get_daemons_by_types.return_value = ['loki.b', 'loki.a']
+
+    assert AlloyService.get_dependencies(mgr) == ['loki.a', 'loki.b']
+
+
+def test_promtail_get_dependencies():
+    from cephadm.services.monitoring import PromtailService
+
+    mgr = _dependency_test_mgr()
+    mgr.cache.get_daemons_by_types.return_value = ['loki.b', 'loki.a']
+
+    assert PromtailService.get_dependencies(mgr) == ['loki.a', 'loki.b']

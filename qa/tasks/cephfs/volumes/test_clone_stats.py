@@ -357,6 +357,103 @@ class TestCloneProgressReporter(CloneProgressReporterHelper):
 
         self._wait_for_clone_to_complete(c)
 
+    def test_clone_status_progress_does_not_exceed_100_percent(self):
+        '''
+        Clone progress must stay within 100% for a tiny source snapshot.
+
+        Progress compares the source snapshot data path to the clone's data
+        directory (path). Measuring against base_path instead also counts
+        .meta and other non-cloned entries, which inflates "percentage
+        cloned", "amount cloned" and "files cloned" well above 100% when the
+        snapshot is small (as seen with CSI clones of nearly-empty PVCs).
+        '''
+        v = self.volname
+        sv = 'sv1'
+        ss = 'ss1'
+        # "clone" must be part of clone name for sake of tearDown()
+        c = 'ss1clone1'
+
+        self.run_ceph_cmd(f'fs subvolume create {v} {sv} --mode=777')
+
+        # Enough files that in-progress lasts long enough to sample; tiny
+        # total size so a base_path bug (.meta included) would exceed 100%.
+        # Keep nfiles < 1000 so amount/files ratios stay unitless (format_*
+        # width=4) and float() parsing below remains valid.
+        nfiles = 900
+        subvolpath = self._get_subvolume_path(v, sv)
+        self.mount_a.run_shell_payload(
+            f'cd {subvolpath} && for i in $(seq 1 {nfiles}); do printf x > f$i; done')
+        self.wait_till_rbytes_is_right(v, sv, nfiles)
+
+        self.run_ceph_cmd(f'fs subvolume snapshot create {v} {sv} {ss}')
+
+        # Cloning a tiny snapshot can race past in-progress before we sample
+        # progress_report. Retry a few times rather than dropping the assert.
+        max_attempts = 5
+        saw_progress_report = False
+        for attempt in range(1, max_attempts + 1):
+            if attempt > 1:
+                log.info(
+                    f'retrying clone progress sampling '
+                    f'(attempt {attempt}/{max_attempts})')
+                self._wait_for_clone_to_complete(c)
+                self.run_ceph_cmd(f'fs subvolume rm --force {v} {c}')
+                self._wait_for_trash_empty()
+
+            self.run_ceph_cmd(f'fs subvolume snapshot clone {v} {sv} {ss} {c}')
+
+            # Tighter poll to catch a short in-progress window; more tries so
+            # wall-clock budget stays ~60s per attempt (same as 120 * 0.5s).
+            with safe_while(tries=300, sleep=0.2) as proceed:
+                while proceed():
+                    o = json.loads(
+                        self.get_ceph_cmd_stdout(f'fs clone status {v} {c}'))
+                    state = o['status']['state']
+                    if state == 'complete':
+                        break
+                    if state != 'in-progress':
+                        continue
+
+                    report = o['status'].get('progress_report')
+                    if not report:
+                        continue
+
+                    saw_progress_report = True
+                    percent_str = report['percentage cloned']
+                    percent = float(percent_str.rstrip('%'))
+                    log.debug(f'clone progress report = {report}')
+                    self.assertLessEqual(
+                        percent, 100.0,
+                        f'percentage cloned must not exceed 100%, got '
+                        f'{percent_str} (report={report})')
+
+                    # Human-readable ratios are emitted without a unit suffix
+                    # for values that fit in a few digits (e.g. "307/47").
+                    amt_cloned, amt_total = report['amount cloned'].split('/')
+                    self.assertLessEqual(
+                        float(amt_cloned), float(amt_total),
+                        f'amount cloned must not exceed source size, got '
+                        f'{report["amount cloned"]} (report={report})')
+
+                    files_cloned, files_total = (
+                        report['files cloned'].split('/'))
+                    self.assertLessEqual(
+                        float(files_cloned), float(files_total),
+                        f'files cloned must not exceed source file count, got '
+                        f'{report["files cloned"]} (report={report})')
+
+            if saw_progress_report:
+                break
+            log.warning(
+                f'attempt {attempt}/{max_attempts}: clone reached complete '
+                f'without observing progress_report')
+
+        self.assertTrue(
+            saw_progress_report,
+            f'expected to observe progress_report while clone was '
+            f'in-progress (tried {max_attempts} attempts)')
+        self._wait_for_clone_to_complete(c)
+
     def test_clones_less_than_cloner_threads(self):
         '''
         Test that one progress bar is printed in output of "ceph status" output
@@ -475,6 +572,16 @@ class TestCloneProgressReporter(CloneProgressReporterHelper):
         self.wait_till_rbytes_is_right(v, sv, size)
 
         self.run_ceph_cmd(f'fs subvolume rm {v} {sv} --retain-snapshots')
+
+        # The reporter publishes the bar 1s after the clone is queued and
+        # removes it as soon as the copy finishes. The first "ceph status"
+        # sample is immediate, so it lands before that timer, and the next
+        # sample is 10s later. A 10GB copy can finish inside that gap. Hold
+        # the clone in pending long enough that the bar is still up at the
+        # second sample. 0% progress still reports "1 ongoing clones".
+        self.config_set('mgr', 'mgr/volumes/snapshot_clone_delay', '15')
+        self.addCleanup(self.config_rm, 'mgr', 'mgr/volumes/snapshot_clone_delay')
+
         self.run_ceph_cmd(f'fs subvolume snapshot clone {v} {sv} {ss} {c}')
 
         with safe_while(tries=15, sleep=10) as proceed:
@@ -614,7 +721,9 @@ class TestCloneProgressReporter(CloneProgressReporterHelper):
 
         self.config_set('mgr', 'mgr/volumes/snapshot_clone_no_wait', 'false')
         self.run_ceph_cmd(f'fs subvolume create {v} {sv} --mode=777')
-        size = self._do_subvolume_io(sv, None, None, 30, 100)
+        # 10GB so the first clones are still copying when the second sample
+        # is taken. A 3GB copy can finish before that sample.
+        size = self._do_subvolume_io(sv, None, None, 100, 100)
 
         self.run_ceph_cmd(f'fs subvolume snapshot create {v} {sv} {ss}')
         self.wait_till_rbytes_is_right(v, sv, size)
@@ -622,9 +731,22 @@ class TestCloneProgressReporter(CloneProgressReporterHelper):
         for i in c[:5]:
             self.run_ceph_cmd(f'fs subvolume snapshot clone {v} {sv} {ss} {i}')
 
-        tuple_ = self.get_both_progress_fractions_and_onpen_count()
-        if isinstance(tuple_, (list, tuple)) and len(tuple_) == 3:
-            on_p, onpen_p, onpen_count = tuple_
+        # The bar is published at 0% as soon as a clone is queued. Adding
+        # more 0% clones does not lower the average, so wait until the
+        # first set has actually copied some data.
+        msg = 'clone progress stayed at 0%'
+        with safe_while(tries=20, sleep=1, action=msg) as proceed:
+            while proceed():
+                on_p, onpen_p, onpen_count = \
+                    self.get_both_progress_fractions_and_onpen_count()
+                if onpen_p > 0:
+                    break
+
+        # Keep the clones launched below at 0% (pending) so they pull the
+        # ongoing+pending average down. Without this they start copying
+        # during the launch loop and the average may not fall.
+        self.config_set('mgr', 'mgr/volumes/snapshot_clone_delay', '15')
+        self.addCleanup(self.config_rm, 'mgr', 'mgr/volumes/snapshot_clone_delay')
 
         # this should cause onpen progress bar to go back
         for i in c[5:]:
@@ -814,7 +936,10 @@ class TestOngoingClonesCounter(CloneProgressReporterHelper):
         sv_path = self.get_ceph_cmd_stdout(f'fs subvolume getpath {v} {sv}')
         sv_path = sv_path[1:]
 
-        size = self._do_subvolume_io(sv, None, None, 30, 100)
+        # 10GB so all cloner threads stay busy longer than the 1s poll
+        # and the mgr's progress report to the mon. A 3GB copy can finish
+        # first, and the bar then reports fewer than MAX_THREADS ongoing.
+        size = self._do_subvolume_io(sv, None, None, 100, 100)
         self.run_ceph_cmd(f'fs subvolume snapshot create {v} {sv} {ss}')
         self.wait_till_rbytes_is_right(v, sv, size)
 
@@ -823,7 +948,7 @@ class TestOngoingClonesCounter(CloneProgressReporterHelper):
 
         msg = ('messages for progress bars for snapshot cloning are not how '
                'they were expected')
-        with safe_while(tries=20, sleep=1, action=msg) as proceed:
+        with safe_while(tries=30, sleep=1, action=msg) as proceed:
             while proceed():
                 pevs = self.get_pevs_from_ceph_status(c)
 
@@ -860,10 +985,7 @@ class TestOngoingClonesCounter(CloneProgressReporterHelper):
     def test_for_4_ongoing_clones(self):
         self._run_test(MAX_THREADS=4, NUM_OF_CLONES=8)
 
-    # NOTE: once in many runs with teuthology clones finish much faster than
-    # expected. causing the message on the clone progress bars to have less
-    # than 6 clones leading to failure. if this happens too often perhaps Sepia
-    # lab machines are too fast and deleting this test should be considered
-    # since other tests in this class also test this feature.
     def test_for_6_ongoing_clones(self):
-        self._run_test(MAX_THREADS=6, NUM_OF_CLONES=24)
+        # Two clones past the thread count are enough for the "total"
+        # bar. Queuing many more made the launch longer than the copy.
+        self._run_test(MAX_THREADS=6, NUM_OF_CLONES=8)

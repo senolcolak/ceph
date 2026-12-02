@@ -26,7 +26,7 @@
 #include "common/admin_finisher.h"
 #include "include/common_fwd.h"
 #include "include/types.h"
-#include "include/filepath.h"
+#include "common/filepath.h"
 #include "include/elist.h"
 #include "include/rados/rados_types.hpp"
 
@@ -68,6 +68,7 @@ class Session;
 class Migrator;
 
 class Session;
+class QuarantineTracker;
 
 class ESubtreeMap;
 
@@ -315,6 +316,11 @@ class MDCache {
   void eval_remote(CDentry *dn)
   {
     stray_manager.eval_remote(dn);
+  }
+
+  void drop_stray_requests_to(mds_rank_t who)
+  {
+    stray_manager.drop_requests_to(who);
   }
 
   void _send_discover(discover_info_t& dis);
@@ -616,6 +622,9 @@ private:
       mdr = _mdr;
     }
     void finish(int r) override {
+      if (quarantine && cache && mdr) {
+        cache->schedule_quarantine_cleanup(mdr);
+      }
       if (finisher) {
         finisher->complete(r);
         finisher = nullptr;
@@ -625,6 +634,9 @@ private:
     MDCache *cache;
     MDRequestRef mdr;
     Context* finisher = nullptr;
+    bool quarantine = false;
+    unsigned qtine_op = 0;
+    inodeno_t qtine_root_ino;
   };
   MDRequestRef quiesce_path(filepath p, C_MDS_QuiescePath* c, Formatter *f = nullptr, std::chrono::milliseconds delay = 0ms);
   MDRequestRef get_quiesce_inode_op(CInode* in) {
@@ -705,6 +717,10 @@ private:
   void rejoin_start(MDSContext *rejoin_done_);
   void rejoin_gather_finish();
   void rejoin_send_rejoins();
+  void rejoin_send_rejoins_if_pending() {
+    if (rejoins_pending)
+      rejoin_send_rejoins();
+  }
   void rejoin_export_caps(inodeno_t ino, client_t client, const cap_reconnect_t& icr,
 			  int target=-1, bool drop_path=false) {
     auto& ex = cap_exports[ino];
@@ -1156,6 +1172,18 @@ private:
 
   void uninline_data_work(MDRequestRef mdr);
 
+  void quarantine_dir_auth(const MDRequestRef& mdr);
+  void quarantine_work(const MDRequestRef& mdr);
+  void quarantine_inode(MDRequestRef const& mdr);
+  void start_quarantine_inode_work(CInode *qtine_root_in, unsigned qtine_op, QtineMgrRef qtine_mgr);
+  bool start_revoke_caps_for_inode(CInode *in, inodeno_t qtine_root_ino, unsigned qtine_op);
+  void schedule_quarantine_cleanup(const MDRequestRef& mdr);
+  void abort_quarantine_op(inodeno_t qtine_root_ino, unsigned qtine_op);
+  void start_quarantine_cap_revocation(CInode *root, unsigned qtine_op,
+                                       Context *on_finish = nullptr);
+  void handle_quarantine_policy_update(CInode *root, bool was_quarantined,
+                                       bool is_quarantined);
+
   // my leader
   MDSRank *mds;
 
@@ -1223,10 +1251,20 @@ private:
     librados::snap_set_t snaps;
   };
 
-  void file_blockdiff(CInode *in1, CInode *in2, BlockDiff *block_diff, uint64_t max_objects,
+  struct FileBlockDiffSnapshot;
+
+  void file_blockdiff(CInode *in1, snapid_t snapid1,
+                      CInode *in2, snapid_t snapid2,
+                      BlockDiff *block_diff, uint64_t max_objects,
+                      MDSContext *ctx);
+  void file_blockdiff(const FileBlockDiffSnapshot *in1,
+                      const FileBlockDiffSnapshot *in2,
+                      BlockDiff *block_diff, uint64_t max_objects,
                       MDSContext *ctx);
   void aggregate_snap_sets(const std::vector<std::unique_ptr<SnapSetContext>> &snap_set_ctx,
-                           CInode *in1, CInode *in2, BlockDiff *block_diff, Context *on_finish);
+                           const FileBlockDiffSnapshot *in1,
+                           const FileBlockDiffSnapshot *in2,
+                           BlockDiff *block_diff, Context *on_finish);
 
  protected:
   // track leader requests whose peers haven't acknowledged commit
@@ -1297,7 +1335,8 @@ private:
   void send_subtree_resolves();
   void maybe_finish_peer_resolve();
 
-  void rejoin_walk(CDir *dir, const ref_t<MMDSCacheRejoin> &rejoin);
+  void rejoin_walk(CDir *dir, const ref_t<MMDSCacheRejoin> &rejoin,
+                   uint64_t& count);
   void handle_cache_rejoin(const cref_t<MMDSCacheRejoin> &m);
   void handle_cache_rejoin_weak(const cref_t<MMDSCacheRejoin> &m);
   CInode* rejoin_invent_inode(inodeno_t ino, snapid_t last);
@@ -1308,10 +1347,10 @@ private:
 				      std::set<SimpleLock *>& gather_locks);
   void handle_cache_rejoin_ack(const cref_t<MMDSCacheRejoin> &m);
   void rejoin_send_acks();
+  void rejoin_send_acks_and_finish();
   void rejoin_trim_undef_inodes();
   void maybe_send_pending_rejoins() {
-    if (rejoins_pending)
-      rejoin_send_rejoins();
+    rejoin_send_rejoins_if_pending();
   }
 
   void touch_inode(CInode *in) {
@@ -1414,9 +1453,11 @@ private:
   // [rejoin]
   bool rejoins_pending = false;
   std::set<mds_rank_t> rejoin_gather;      // nodes from whom i need a rejoin
+  std::set<mds_rank_t> rejoin_weak_applied; // survivor: OP_WEAK already applied
   std::set<mds_rank_t> rejoin_sent;        // nodes i sent a rejoin to
   std::set<mds_rank_t> rejoin_ack_sent;    // nodes i sent a rejoin to
   std::set<mds_rank_t> rejoin_ack_gather;  // nodes from whom i need a rejoin ack
+  Context *rejoin_ack_delay_event = nullptr;  // pending mds_debug_rejoin_ack_delay timer
   std::map<mds_rank_t,std::map<inodeno_t,std::map<client_t,Capability::Import> > > rejoin_imported_caps;
   std::map<inodeno_t,std::pair<mds_rank_t,std::map<client_t,Capability::Export> > > rejoin_peer_exports;
 
@@ -1626,6 +1667,7 @@ private:
   DecayCounter quiesce_counter;
   uint64_t quiesce_threshold;
   std::chrono::milliseconds quiesce_sleep;
+
 };
 
 /**

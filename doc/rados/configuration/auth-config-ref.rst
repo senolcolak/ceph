@@ -242,6 +242,12 @@ Time to Live
 .. confval:: auth_mon_ticket_ttl
 .. confval:: auth_service_ticket_ttl
 
+After decrypting a service ticket, the server checks its fields for signs
+of corruption. It rejects unexpected auid values, allow_all, malformed
+capability data, and invalid timestamps.
+
+Ticket creation must be within five minutes of session-key creation,
+since the monitor creates both together.
 
 
 .. _cephx-upgrade:
@@ -363,7 +369,8 @@ this upgrade, it's necessary to do the upgrade in several steps.
 
    .. note:: If you have updated ``auth_preferred_cipher`` then you can omit ``--key-type``.
 
-   Copy the ``keyring`` file to the machine running the daemon, then execute:
+   Copy the ``keyring`` file to the machine running the daemon. In the commands
+   below, ``$COPIED_KEYRING`` is the path of that copy. Then execute:
 
    .. code:: bash
 
@@ -371,26 +378,45 @@ this upgrade, it's necessary to do the upgrade in several steps.
 
    Adjust the above script based on where the data directory for your daemons are located.
 
-   If the daemon is an OSD created using ceph-volume the ``osd_key`` bluestore label may also
-   need to be updated. To find the device that must be passed to the bluestore tool:
+   If the daemon is an OSD created by ``ceph-volume``, you must also update the
+   ``osd_key`` BlueStore label. ``ceph-volume`` activates the OSD each time its
+   host boots, and activation rewrites the OSD's keyring file from this label.
+   If the label is wrong, the restart below still works, because the keyring
+   file has the new key, but the OSD fails to authenticate after its host next
+   boots. To find the device that must be passed to ``ceph-bluestore-tool``,
+   run:
 
    .. code:: bash
 
-       ceph-volume lvm list $OSD_ID --format json
+       ceph-volume lvm list $ID --format json
 
-   and find the ``lv_path`` field. Or, for a raw OSD:
+   and find the ``lv_path`` field of the entry whose ``type`` is ``block``.
+   Or, for a raw OSD:
 
    .. code:: bash
 
        ceph-volume raw list --format json
 
-   and find the ``device`` field for the OSD who's key you wish to rotate.
+   and find the ``device`` field for the OSD whose key you are rotating.
 
-   Once the device path is acquired the bluestore label can be rotated by executing:
+   Once you have the device path, write the new key to the BlueStore label. The
+   label must hold the key itself, not the path of a keyring file, so extract
+   the key from the keyring with ``ceph-authtool``:
 
    .. code:: bash
 
-       ceph-bluestore-tool --dev $DEV_PATH set-label-key --key osd_key -v $COPIED_KEYRING
+       ceph-bluestore-tool --dev $DEV_PATH set-label-key --key osd_key \
+           -v "$(ceph-authtool $COPIED_KEYRING -n osd.$ID --print-key)"
+
+   Check the label before you restart the OSD:
+
+   .. code:: bash
+
+       ceph-bluestore-tool --dev $DEV_PATH show-label | grep osd_key
+
+   The value of ``osd_key`` must be the same string as the ``key =`` line in
+   ``$COPIED_KEYRING``. If it shows anything else, such as a file path, run the
+   ``set-label-key`` command again before you go on.
 
    Finally, restart the daemon:
 
@@ -525,7 +551,7 @@ this upgrade, it's necessary to do the upgrade in several steps.
 
    .. code:: bash
 
-       ceph -n client.admin -k /etc/ceph/ceph.client.admin.keyring ceph auth ls
+       ceph -n client.admin -k /etc/ceph/ceph.client.admin.keyring auth ls
 
    If everything looks good, remove the backup key:
 
@@ -555,7 +581,8 @@ this upgrade, it's necessary to do the upgrade in several steps.
 
    If the client's software (e.g. ``ceph-fuse`` or the Linux kernel driver) is
    up-to-date on all machines using the key, you may rotate the key and
-   distribute it.
+   distribute it. Kernel clients need Linux 7.0 for ``aes256k`` keys; see
+   :ref:`cephx-older-kernel-clients`.
 
    .. code:: bash
 
@@ -646,6 +673,25 @@ This can be imported into a new keyring using ``ceph-authtool``:
 .. note:: The key must be distributed to all locations where the key is in use.
 
 
+.. _cephx-older-kernel-clients:
+
+Older Kernel Clients
+--------------------
+
+The Linux kernel client (CephFS and RBD) supports ``aes256k`` keys since
+Linux 7.0. For older kernels, allow ``aes`` and give those clients an
+``aes`` key:
+
+.. code:: bash
+
+    ceph mon set auth_allowed_ciphers aes,aes256k
+    ceph auth get-or-create client.foo --key-type aes ...
+
+For a few seconds after the ``mon set``, creating the key may fail with
+``creating key with insecure key type ("aes") not allowed``; retry.
+
+``ceph-fuse`` and ``rbd-nbd`` do not use the kernel client.
+
 .. _auth_emergency_allowed_ciphers:
 
 Emergency Allowed Ciphers
@@ -653,7 +699,7 @@ Emergency Allowed Ciphers
 
 The Monitors maintain the set of allowed ciphers for credential keys in the ``MonMap``. This is normally set live on the cluster using:
 
-.. prompt: bash
+.. code:: bash
 
    ceph mon set auth_allowed_ciphers <cipher1,cipher2,...>
 
@@ -663,7 +709,9 @@ startup configuration:
 
 .. confval:: mon_auth_emergency_allowed_ciphers
 
-This will allow your existing ``client.admin`` or other administrative key to authenticate as normal.
+Setting this config to include ``aes,aes256k`` or whatever the missing ciphers
+are will allow your existing ``client.admin`` or other administrative keys to
+authenticate as normal.
 
 When this configuration is set, the Monitors will raise the
 :ref:`auth-emergency-ciphers-set` health warning. It should only be set on a

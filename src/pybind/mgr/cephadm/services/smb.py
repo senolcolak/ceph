@@ -32,6 +32,7 @@ from .cephadmservice import (
     AuthEntity,
     CephService,
     CephadmDaemonDeploySpec,
+    DaemonDeployContext,
     simplified_keyring,
 )
 from ..tlsobject_types import TLSCredentials, EMPTY_TLS_CREDENTIALS
@@ -48,6 +49,20 @@ logger = logging.getLogger(__name__)
 def _add_cfg(cfg_dict: Dict[str, Any], key: str, value: Any) -> None:
     if value:
         cfg_dict[key] = value
+
+
+def _redacted_config(config_blobs: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a copy of config_blobs that is safe to log.
+
+    The keyring and file contents (TLS keys, external cluster keyrings) are
+    secrets. Keep this in sync if new secret values are added to the config.
+    """
+    out = dict(config_blobs)
+    if 'keyring' in out:
+        out['keyring'] = '<redacted>'
+    if 'files' in out:
+        out['files'] = sorted(out['files'])
+    return out
 
 
 @register_cephadm_service
@@ -142,13 +157,13 @@ class SMBService(CephService):
         return None
 
     def prepare_create(
-        self, daemon_spec: CephadmDaemonDeploySpec
+            self,
+            deploy_ctx: DaemonDeployContext,
     ) -> CephadmDaemonDeploySpec:
+        daemon_spec = deploy_ctx.daemon_spec
         assert self.TYPE == daemon_spec.daemon_type
         logger.debug('smb prepare_create')
-        daemon_spec.final_config, daemon_spec.deps = self.generate_config(
-            daemon_spec
-        )
+        daemon_spec.final_config, daemon_spec.deps = self.generate_config(deploy_ctx)
         return daemon_spec
 
     # Flat SSL fields on SMBSpec per feature, used as a fallback when
@@ -223,8 +238,10 @@ class SMBService(CephService):
         return self._lookup_rgw_creds_uri(self.mgr, cluster_id)
 
     def generate_config(
-        self, daemon_spec: CephadmDaemonDeploySpec
+            self,
+            deploy_ctx: DaemonDeployContext,
     ) -> Tuple[Dict[str, Any], List[str]]:
+        daemon_spec = deploy_ctx.daemon_spec
         logger.debug('smb generate_config')
         assert self.TYPE == daemon_spec.daemon_type
         super().register_for_certificates(daemon_spec)
@@ -304,9 +321,11 @@ class SMBService(CephService):
         if smb_spec.tunables:
             config_blobs['tunables'] = smb_spec.tunables
 
-        logger.debug('smb generate_config: %r', config_blobs)
+        logger.debug(
+            'smb generate_config: %r', _redacted_config(config_blobs)
+        )
         self._configure_cluster_meta(smb_spec, daemon_spec)
-        deps = sorted(self.get_dependencies(self.mgr, smb_spec))
+        deps = self.get_dependencies(self.mgr, smb_spec, daemon_spec.daemon_type)
         return config_blobs, deps
 
     def _cert_or_uri(self, data: Optional[str]) -> Optional[str]:
@@ -328,6 +347,29 @@ class SMBService(CephService):
     ) -> None:
         # TODO ???
         logger.warning('config_dashboard is a no-op')
+
+    def post_remove(self, daemon: DaemonDescription, is_failed_deploy: bool) -> None:
+        """
+        Called after a daemon is removed.
+        """
+        super().post_remove(daemon, is_failed_deploy=is_failed_deploy)
+
+        svc_name = daemon.service_name()
+        host = daemon.hostname
+        if self._other_daemons_in_service(daemon):
+            logger.debug(
+                "Not removing TLS cert/key for %s: daemons still present in service",
+                svc_name
+            )
+            return
+        for feature in SMB_FEATURE_SUPPORTS_SSL:
+            self.mgr.cert_mgr.rm_inline_saved_cert_key_pair(
+                f'smb_{feature}_ssl_cert',
+                f'smb_{feature}_ssl_key',
+                service_name=svc_name,
+                host=host,
+                ca_cert_name=f'smb_{feature}_ca_cert',
+            )
 
     def get_auth_entity(self, daemon_id: str, host: str = "", rados_user: str = '') -> AuthEntity:
         # We want a clear, distinct auth entity for fetching the config versus
@@ -525,9 +567,9 @@ class SMBService(CephService):
         return ip
 
     @classmethod
-    def get_dependencies(
+    def _get_service_dependencies(
         cls,
-        mgr: 'CephadmOrchestrator',
+        mgr: "CephadmOrchestrator",
         spec: Optional[ServiceSpec] = None,
         daemon_type: Optional[str] = None,
     ) -> List[str]:
@@ -544,6 +586,50 @@ class SMBService(CephService):
             out.append(Dep.META(f'ceph_cluster_config.{ccc.alias}', value))
         # Add features as a dependency
         out.append(Dep.FIELD('features', ','.join(sorted(smb_spec.features or []))))
+
+        # SMB has per-feature TLS settings rather than the generic ServiceSpec
+        # TLS fields. Track the effective certificate inputs for each enabled
+        # feature so certificate rotation triggers daemon reconfiguration.
+        for feature, ssl_params in smb_spec.ssl_certificates.items():
+            if feature not in SMB_FEATURE_SUPPORTS_SSL or not ssl_params.enabled:
+                continue
+
+            prefix = f'ssl_certificates.{feature}'
+            out.append(
+                Dep.FIELD(
+                    f'{prefix}.certificate_source',
+                    ssl_params.certificate_source or '',
+                )
+            )
+
+            cert = ssl_params.ssl_cert
+            key = ssl_params.ssl_key
+            ca_cert = ssl_params.ssl_ca_cert
+
+            # Keep supporting the legacy flat certificate fields used as a
+            # fallback by _get_feature_certs().
+            flat_attrs = cls._FEATURE_FLAT_ATTRS.get(feature)
+            if flat_attrs:
+                cert_attr, key_attr, ca_attr = flat_attrs
+                cert = cert or getattr(smb_spec, cert_attr, None)
+                key = key or getattr(smb_spec, key_attr, None)
+                ca_cert = ca_cert or getattr(smb_spec, ca_attr, None)
+
+            if cert:
+                out.append(
+                    Dep.FIELD(f'{prefix}.ssl_cert', utils.config_hash(cert))
+                )
+            if key:
+                out.append(
+                    Dep.FIELD(f'{prefix}.ssl_key', utils.config_hash(key))
+                )
+            if ca_cert:
+                out.append(
+                    Dep.FIELD(
+                        f'{prefix}.ssl_ca_cert', utils.config_hash(ca_cert)
+                    )
+                )
+
         rgw_creds_uri = cls._lookup_rgw_creds_uri(mgr, smb_spec.cluster_id) or ''
         out.append(Dep.FIELD('rgw_creds_uri', rgw_creds_uri))
         return out

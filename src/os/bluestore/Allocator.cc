@@ -124,6 +124,8 @@ double Allocator::get_fragmentation_score()
     size_t sc_shifted = size_t(1) << sc;
     double x = double(v - sc_shifted) / sc_shifted; //x is <0,1) in its scale grade
     // linear extrapolation in its scale grade
+    ceph_assert(sc < scales.size());
+    ceph_assert(sc + 1 < scales.size());
     double score = (sc_shifted    ) * scales[sc]   * (1-x) +
                    (sc_shifted * 2) * scales[sc+1] * x;
     return score;
@@ -134,7 +136,14 @@ double Allocator::get_fragmentation_score()
     score_sum += get_score(len);
     sum += len;
   };
-  foreach(iterated_allocation);
+  foreach_interruptible(iterated_allocation);
+  // Free space of at most one block cannot be fragmented; report 0.
+  // sum == 0: get_score(0) is not defined.
+  // sum == block_size: ideal == terrible (one block_size chunk either way),
+  // so (ideal - score_sum) / (ideal - terrible) below would be 0/0 = NaN.
+  if (sum <= static_cast<uint64_t>(block_size)) {
+    return 0.0;
+  }
 
   double ideal = get_score(sum);
   double terrible = (sum / block_size) * get_score(block_size);

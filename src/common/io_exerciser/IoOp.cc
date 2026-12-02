@@ -14,6 +14,7 @@ using ConsistencyOp = ceph::io_exerciser::ConsistencyOp;
 using SwapOp = ceph::io_exerciser::SwapOp;
 using CopyOp = ceph::io_exerciser::CopyOp;
 using SingleReadOp = ceph::io_exerciser::SingleReadOp;
+using SingleSparseReadOp = ceph::io_exerciser::SingleSparseReadOp;
 using DoubleReadOp = ceph::io_exerciser::DoubleReadOp;
 using TripleReadOp = ceph::io_exerciser::TripleReadOp;
 using SingleWriteOp = ceph::io_exerciser::SingleWriteOp;
@@ -27,6 +28,10 @@ using TruncateOp = ceph::io_exerciser::TruncateOp;
 using SingleTruncateWriteOp = ceph::io_exerciser::SingleTruncateWriteOp;
 using DoubleTruncateWriteOp = ceph::io_exerciser::DoubleTruncateWriteOp;
 using TripleTruncateWriteOp = ceph::io_exerciser::TripleTruncateWriteOp;
+using SingleWriteTruncateOp = ceph::io_exerciser::SingleWriteTruncateOp;
+using DoubleWriteTruncateOp = ceph::io_exerciser::DoubleWriteTruncateOp;
+using SingleFailedWriteTruncateOp = ceph::io_exerciser::SingleFailedWriteTruncateOp;
+using DoubleFailedWriteTruncateOp = ceph::io_exerciser::DoubleFailedWriteTruncateOp;
 
 namespace {
 std::string value_to_string(uint64_t v) {
@@ -167,6 +172,8 @@ std::string ceph::io_exerciser::ReadWriteOp<opType, numIOs>::to_string(
       [[fallthrough]];
     case OpType::Read3:
       return fmt::format("Read{} ({})", numIOs, offset_length_desc);
+    case OpType::SparseRead:
+      return fmt::format("SparseRead ({})", offset_length_desc);
     case OpType::Write:
       [[fallthrough]];
     case OpType::Write2:
@@ -198,6 +205,20 @@ std::unique_ptr<SingleReadOp> SingleReadOp::generate(uint64_t offset,
 std::unique_ptr<SingleReadOp> SingleReadOp::generate(uint64_t offset,
                                   uint64_t length, bool balanced_read) {
   return std::make_unique<SingleReadOp>(offset, length, balanced_read);
+}
+
+SingleSparseReadOp::SingleSparseReadOp(uint64_t offset, uint64_t length,
+                                        std::optional<bool> balanced_read)
+    : ReadWriteOp<OpType::SparseRead, 1>({offset}, {length}, balanced_read) {}
+
+std::unique_ptr<SingleSparseReadOp> SingleSparseReadOp::generate(
+    uint64_t offset, uint64_t length) {
+  return std::make_unique<SingleSparseReadOp>(offset, length, std::nullopt);
+}
+
+std::unique_ptr<SingleSparseReadOp> SingleSparseReadOp::generate(
+    uint64_t offset, uint64_t length, bool balanced_read) {
+  return std::make_unique<SingleSparseReadOp>(offset, length, balanced_read);
 }
 
 DoubleReadOp::DoubleReadOp(uint64_t offset1, uint64_t length1, uint64_t offset2,
@@ -383,6 +404,82 @@ std::unique_ptr<TripleFailedWriteOp> TripleFailedWriteOp::generate(
   return std::make_unique<TripleFailedWriteOp>(offset1, length1, offset2,
                                                length2, offset3, length3);
 }
+
+template <OpType opType, int N>
+ceph::io_exerciser::WriteTruncateOp<opType, N>::WriteTruncateOp(
+    uint64_t offset, uint64_t length,
+    std::array<uint64_t, N>&& size)
+    : TestOp<opType>(), offset(offset), length(length), size(size) {}
+
+template <OpType opType, int N>
+std::string ceph::io_exerciser::WriteTruncateOp<opType, N>::to_string(
+    uint64_t block_size) const {
+  std::string name;
+  if constexpr (opType == OpType::FailedWriteTruncate ||
+                opType == OpType::FailedWriteTruncate2) {
+    name = "FailedWriteTruncate";
+  } else {
+    name = "WriteTruncate";
+  }
+  if constexpr (N > 1) {
+    name += std::to_string(N);
+  }
+  std::string result = name + " (offset=" + value_to_string(offset * block_size) +
+                       ", length=" + value_to_string(length * block_size);
+  for (int i = 0; i < N; i++) {
+    result += ", size" + (N > 1 ? std::to_string(i + 1) : "") + "=" +
+              value_to_string(size[i] * block_size);
+  }
+  result += ")";
+  return result;
+}
+
+SingleWriteTruncateOp::SingleWriteTruncateOp(uint64_t offset, uint64_t length,
+                                             uint64_t size)
+    : WriteTruncateOp<OpType::WriteTruncate, 1>(offset, length, {size}) {}
+
+std::unique_ptr<SingleWriteTruncateOp> SingleWriteTruncateOp::generate(
+    uint64_t offset, uint64_t length, uint64_t size) {
+  return std::make_unique<SingleWriteTruncateOp>(offset, length, size);
+}
+
+DoubleWriteTruncateOp::DoubleWriteTruncateOp(uint64_t offset, uint64_t length,
+                                             uint64_t size1, uint64_t size2)
+    : WriteTruncateOp<OpType::WriteTruncate2, 2>(offset, length,
+                                                 {size1, size2}) {}
+
+std::unique_ptr<DoubleWriteTruncateOp> DoubleWriteTruncateOp::generate(
+    uint64_t offset, uint64_t length, uint64_t size1, uint64_t size2) {
+  return std::make_unique<DoubleWriteTruncateOp>(offset, length, size1, size2);
+}
+
+SingleFailedWriteTruncateOp::SingleFailedWriteTruncateOp(
+    uint64_t offset, uint64_t length, uint64_t size)
+    : WriteTruncateOp<OpType::FailedWriteTruncate, 1>(offset, length, {size}) {}
+
+std::unique_ptr<SingleFailedWriteTruncateOp>
+SingleFailedWriteTruncateOp::generate(uint64_t offset, uint64_t length,
+                                      uint64_t size) {
+  return std::make_unique<SingleFailedWriteTruncateOp>(offset, length, size);
+}
+
+DoubleFailedWriteTruncateOp::DoubleFailedWriteTruncateOp(
+    uint64_t offset, uint64_t length, uint64_t size1, uint64_t size2)
+    : WriteTruncateOp<OpType::FailedWriteTruncate2, 2>(offset, length,
+                                                       {size1, size2}) {}
+
+std::unique_ptr<DoubleFailedWriteTruncateOp>
+DoubleFailedWriteTruncateOp::generate(uint64_t offset, uint64_t length,
+                                      uint64_t size1, uint64_t size2) {
+  return std::make_unique<DoubleFailedWriteTruncateOp>(offset, length, size1,
+                                                       size2);
+}
+
+// Explicit template instantiations
+template class ceph::io_exerciser::WriteTruncateOp<OpType::WriteTruncate, 1>;
+template class ceph::io_exerciser::WriteTruncateOp<OpType::WriteTruncate2, 2>;
+template class ceph::io_exerciser::WriteTruncateOp<OpType::FailedWriteTruncate, 1>;
+template class ceph::io_exerciser::WriteTruncateOp<OpType::FailedWriteTruncate2, 2>;
 
 template <ceph::io_exerciser::OpType opType>
 ceph::io_exerciser::InjectErrorOp<opType>::InjectErrorOp(

@@ -10,6 +10,10 @@ target_link_libraries(jerasure_utils legacy-option-headers)
 # jerasure_init is ceph's own glue code for galois field initialization,
 # not part of the jerasure library itself.
 add_library(jerasure_init_objs OBJECT jerasure_init.cc)
+if(WITH_SYSTEM_JERASURE)
+  # jerasure_finish() must not free the Galois fields of a shared libJerasure
+  target_compile_definitions(jerasure_init_objs PRIVATE WITH_SYSTEM_JERASURE)
+endif()
 
 if(NOT WITH_SYSTEM_JERASURE)
 # Set the CFLAGS correctly for gf-complete based on SIMD compiler support
@@ -72,10 +76,12 @@ if(HAVE_ARM_NEON OR HAVE_ARMV8_SIMD)
 endif()
 
 add_library(gf-complete_objs OBJECT ${gf-complete_srcs})
-set_target_properties(gf-complete_objs PROPERTIES
-  COMPILE_FLAGS "${SIMD_COMPILE_FLAGS}")
+target_compile_options(gf-complete_objs PRIVATE ${SIMD_COMPILE_FLAGS})
 set_target_properties(gf-complete_objs PROPERTIES
   COMPILE_DEFINITIONS "${GF_COMPILE_FLAGS}")
+# skip -Wconditional-uninitialized for vendored gf-complete sources
+target_compile_options(gf-complete_objs PRIVATE
+  $<$<C_COMPILER_ID:AppleClang,Clang>:-Wno-conditional-uninitialized>)
 
 set(jerasure_srcs
   jerasure/src/cauchy.c

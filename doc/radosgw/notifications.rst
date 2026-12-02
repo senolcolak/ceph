@@ -130,12 +130,22 @@ the following command:
 
    radosgw-admin topic stats --topic={topic-name} [--tenant={tenant}]
 
-Dump (in JSON format) all pending bucket notifications of a persistent topic
+The command also reports, for each queue shard of the topic, the radosgw that
+currently owns it and the time at which that ownership expires. A shard that is
+not owned by any radosgw is reported without an owner.
+
+Dump (in JSON format) the pending bucket notifications of a persistent topic
 by running the following command:
 
 .. prompt:: bash #
 
-   radosgw-admin topic dump --topic={topic-name} [--tenant={tenant}] [--max-entries={max-entries}]
+   radosgw-admin topic dump --topic={topic-name} [--tenant={tenant}] [--max-entries={max-entries}] [--marker={marker}]
+
+At most ``max-entries`` notifications are returned. If more are pending, the
+result has ``truncated`` set to ``true`` and holds the ``marker`` from which the
+next command should continue. The ``marker`` is the one reported by the previous
+dump, and is rejected if it does not refer to a position in the queue. If
+``max-entries`` is not given, all pending notifications are dumped.
 
 
 Notification Performance Statistics
@@ -186,6 +196,14 @@ configuration, we should send smaller batches using:
 Default Kerberos service name to be used for Kafka SASL/GSSAPI:
 
 .. confval:: rgw_kafka_sasl_kerberos_service_name
+
+The following options set how long RGW tries to deliver each message, when it
+closes an idle connection to a broker, and how long it waits for replies from
+brokers:
+
+.. confval:: rgw_kafka_message_timeout
+.. confval:: rgw_kafka_connection_idle
+.. confval:: rgw_kafka_sleep_timeout
 
 Bucket Notification REST API
 ----------------------------
@@ -249,6 +267,7 @@ and must be between 1 and 256 characters long. To relax these requirements, use:
    [&Attributes.entry.22.key=sasl-kerberos-service-name&Attributes.entry.22.value=<kerberos-service-name>]
    [&Attributes.entry.23.key=sasl-kerberos-principal&Attributes.entry.23.value=<kerberos-principal>]
    [&Attributes.entry.24.key=sasl-kerberos-keytab&Attributes.entry.24.value=<kerberos-keytab-path>]
+   [&Attributes.entry.25.key=ca-cert&Attributes.entry.25.value=<PEM encoded CA certificate>]
 
 Request parameters:
 
@@ -289,6 +308,14 @@ Request parameters:
   - ``sns:SetTopicAttributes``:  To set attributes for the existing topic
   - ``sns:DeleteTopic``:         To delete the existing topic
   - ``sns:Publish``:             To be able to create/subscribe notification on existing topic
+  - ``sns:CreateTopic``:         To update the existing topic with CreateTopic
+
+  For backward compatibility, if a topic has no policy, then users other than
+  its owner can still create notifications that publish to it, unless they are
+  :ref:`account users <radosgw-account>`. To require that ``sns:Publish`` be
+  granted to them by a policy, enable:
+
+  .. confval:: rgw_topic_require_publish_policy
 
 - HTTP endpoint
 
@@ -336,6 +363,10 @@ Request parameters:
  - ``ca-location``: If this is provided and a secure connection is used, the
    specified CA will be used instead of the default CA to authenticate the
    broker.
+ - ``ca-cert``: PEM-encoded CA certificate content passed directly as a string.
+   When provided, this takes precedence over ``ca-location`` and avoids the
+   need for a CA file on the RGW host — useful in Rook/Kubernetes deployments
+   where the CA is available as a Secret. Requires ``use-ssl=true``.
  - ``user``/``password``: This should be provided over HTTPS. If not, the
    config parameter ``rgw_allow_notification_secrets_in_cleartext`` must be
    "true" in order to create topics.
@@ -671,6 +702,8 @@ Valid ``AttributeName`` that can be passed:
 - ``ca-location``: If this is provided and a secure connection is used, the
   specified CA will be used instead of the default CA to authenticate the
   broker.
+- ``ca-cert``: PEM-encoded CA certificate content passed directly as a string.
+  Takes precedence over ``ca-location`` when both are set. Requires ``use-ssl=true``.
 - ``mechanism``: May be provided together with ``user``/``password`` (default: ``PLAIN``)
 - ``kafka-ack-level``: No end2end acknowledgement is required. Messages may persist in the
   broker before being delivered to their final destinations.

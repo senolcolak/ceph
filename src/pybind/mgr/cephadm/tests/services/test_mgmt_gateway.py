@@ -3,13 +3,23 @@ from textwrap import dedent
 from unittest.mock import patch
 from typing import List
 
+import pytest
+
 from orchestrator._interface import DaemonDescription
 
 from cephadm.module import CephadmOrchestrator
 from ceph.deployment.service_spec import (
+    CertificateSource,
+    IngressSpec,
     MgmtGatewaySpec,
-    OAuth2ProxySpec
+    OAuth2ProxySpec,
+    PlacementSpec,
 )
+from cephadm.services.cephadmservice import (
+    CephadmDaemonDeploySpec,
+    DaemonDeployContext,
+)
+from cephadm.services.cephadmservice import get_dashboard_endpoints
 from cephadm.services.service_registry import service_registry
 from cephadm.tests.fixtures import with_host, with_service, async_side_effect
 from cephadm.tlsobject_types import TLSCredentials
@@ -43,6 +53,25 @@ class TestMgmtGateway:
         foo_daemons = [DaemonDescription(daemon_type='foo', hostname='f1', ip='fe80::2', ports=[8080])]
         cephadm_module.cache.get_daemons_by_service = lambda name: foo_daemons if name == 'foo' else []
         assert svc.get_service_endpoints('foo') == ['[fe80::2]:8080']
+
+    def test_dashboard_endpoints_use_inventory_ips(self, cephadm_module: CephadmOrchestrator):
+        # nginx dashboard upstreams must use daemon/inventory IPs, not FQDNs,
+        # so mgmt-gateway can reach the dashboard when DNS points elsewhere.
+        svc = service_registry.get_service('mgmt-gateway')
+        mgr_daemons = [
+            DaemonDescription(daemon_type='mgr', daemon_id='a', hostname='h1', ip='10.0.0.1'),
+            DaemonDescription(daemon_type='mgr', daemon_id='b', hostname='h2', ip='fe80::1'),
+            DaemonDescription(daemon_type='mgr', daemon_id='c', hostname='h3'),
+        ]
+        cephadm_module.cache.get_daemons_by_service = lambda name: mgr_daemons if name == 'mgr' else []
+        cephadm_module.inventory.get_addr = lambda hostname: '10.0.0.3' if hostname == 'h3' else hostname
+        cephadm_module.get = lambda key: {
+            'services': {'dashboard': 'https://active.example:8443/'}
+        } if key == 'mgr_map' else {}
+
+        endpoints, scheme = get_dashboard_endpoints(svc)
+        assert scheme == 'https'
+        assert endpoints == ['10.0.0.1:8443', '[fe80::1]:8443', '10.0.0.3:8443']
 
     @patch("cephadm.serve.CephadmServe._run_cephadm")
     @patch("cephadm.services.mgmt_gateway.MgmtGatewayService.get_service_endpoints")
@@ -688,6 +717,63 @@ class TestMgmtGateway:
                 deployed = json.loads(_run_cephadm.call_args.kwargs['stdin'])
                 assert deployed['config_blobs']['files']['nginx_internal.crt'] == ceph_generated_cert
 
+    @pytest.mark.parametrize("ssl,expected_check", [
+        (True, '/usr/bin/curl -fs --connect-timeout 2 --max-time 3 -k https://127.0.0.1:5555/health'),
+        (False, '/usr/bin/curl -fs --connect-timeout 2 --max-time 3 http://127.0.0.1:5555/health'),
+    ])
+    @patch("cephadm.serve.CephadmServe._run_cephadm")
+    @patch("cephadm.services.mgmt_gateway.MgmtGatewayService.get_service_endpoints", lambda _, name: [])
+    @patch("cephadm.services.mgmt_gateway.MgmtGatewayService.get_service_discovery_endpoints", lambda _: [])
+    @patch("cephadm.services.mgmt_gateway.MgmtGatewayService.get_self_signed_certificates_with_label",
+           lambda instance, svc_spec, dspec, label, ip: TLSCredentials(ceph_generated_cert, ceph_generated_key))
+    @patch("cephadm.services.cephadmservice.CephadmService.get_certificates",
+           lambda instance, dspec, ips=None: TLSCredentials(ceph_generated_cert, ceph_generated_key))
+    @patch("cephadm.module.CephadmOrchestrator.get_mgr_ip", lambda _: '::1')
+    @patch('cephadm.cert_mgr.CertMgr.get_root_ca', lambda instance: cephadm_root_ca)
+    @patch("cephadm.services.mgmt_gateway.get_dashboard_endpoints",
+           lambda _: (["ceph-node-2:8443", "ceph-node-2:8443"], "https"))
+    def test_keepalived_checks_mgmt_gateway_on_loopback(
+        self, _run_cephadm, cephadm_module: CephadmOrchestrator, ssl, expected_check
+    ):
+        """HA mode: with a virtual_ip nginx serves clients on the VIP only
+        (no wildcard listener, tracker 74929), so keepalived must check the
+        gateway on the host's loopback, where nginx answers /health, with
+        the gateway's scheme. Checking the host address failed on every
+        host and kept the VIP on a host whose gateway was down."""
+        vip = '10.0.0.200'
+        _run_cephadm.side_effect = async_side_effect(('{}', '', 0))
+        with with_host(cephadm_module, 'ceph-node', addr='10.0.0.1'):
+            cephadm_module.cache.update_host_networks('ceph-node', {
+                '10.0.0.0/24': {'if0': ['10.0.0.1']},
+            })
+            placement = PlacementSpec(hosts=['ceph-node'])
+            gw_spec = MgmtGatewaySpec(port=5555, ssl=ssl, virtual_ip=vip, placement=placement)
+            ingress_spec = IngressSpec(service_type='ingress', service_id='mgmt-gw',
+                                       backend_service='mgmt-gateway',
+                                       virtual_ip=f'{vip}/24', keepalive_only=True,
+                                       keepalived_password='12345', placement=placement)
+            with with_service(cephadm_module, gw_spec):
+                nginx_conf = None
+                for call in _run_cephadm.call_args_list:
+                    stdin = call.kwargs.get('stdin')
+                    if stdin:
+                        files = json.loads(stdin).get('config_blobs', {}).get('files', {})
+                        nginx_conf = files.get('nginx_external_server.conf', nginx_conf)
+                assert nginx_conf is not None
+                listens = [line.split()[1] for line in nginx_conf.splitlines()
+                           if line.strip().startswith('listen')]
+                if ssl:
+                    # clients on the VIP only, the check on the loopback only
+                    assert listens == [f'{vip}:5555', '127.0.0.1:5555']
+                else:
+                    # plain HTTP listens on every address, the loopback included
+                    assert listens == ['5555;']
+                with with_service(cephadm_module, ingress_spec):
+                    keepalived_conf, _ = service_registry.get_service('ingress').keepalived_generate_config(
+                        CephadmDaemonDeploySpec(host='ceph-node', daemon_id='mgmt-gw',
+                                                service_name=ingress_spec.service_name()))
+                    assert f'script "{expected_check}"' in keepalived_conf['files']['keepalived.conf']
+
     @patch("cephadm.serve.CephadmServe._run_cephadm")
     @patch("cephadm.services.mgmt_gateway.MgmtGatewayService.get_service_endpoints")
     @patch("cephadm.services.cephadmservice.CephadmService.get_certificates",
@@ -816,6 +902,74 @@ class TestMgmtGateway:
                     use_current_daemon_image=False,
                 )
 
+    @pytest.mark.parametrize(
+        "service_type",
+        [
+            "mgmt-gateway",
+            "oauth2-proxy",
+        ],
+    )
+    @patch("cephadm.serve.CephadmServe._run_cephadm")
+    @patch("cephadm.services.cephadmservice.CephadmService.get_certificates",
+           lambda instance, dspec, ips=None: TLSCredentials(ceph_generated_cert, ceph_generated_key))
+    @patch("cephadm.services.oauth2_proxy.OAuth2ProxyService.get_certificates",
+           lambda instance, dspec, ips=None: TLSCredentials(ceph_generated_cert, ceph_generated_key))
+    @patch("cephadm.services.mgmt_gateway.MgmtGatewayService.get_self_signed_certificates_with_label",
+           lambda instance, svc_spec, dspec, label, ip: TLSCredentials(ceph_generated_cert, ceph_generated_key))
+    @patch('cephadm.cert_mgr.CertMgr.get_root_ca', lambda instance: cephadm_root_ca)
+    @patch("cephadm.services.mgmt_gateway.get_dashboard_endpoints",
+           lambda _: (["ceph-node-2:8443"], "https"))
+    def test_tls_dependencies_match_reconciliation(
+        self,
+        _run_cephadm,
+        service_type,
+        cephadm_module: CephadmOrchestrator,
+    ):
+        """
+        generate_config() deps (persisted as last_deps) must match
+        sorted_dependencies() (used by reconcile), including TLS deps
+        such as certificate_source.
+        """
+        _run_cephadm.side_effect = async_side_effect(('{}', '', 0))
+        cert_source = CertificateSource.CEPHADM_SIGNED.value
+
+        if service_type == 'mgmt-gateway':
+            spec = MgmtGatewaySpec(certificate_source=cert_source)
+        else:
+            spec = OAuth2ProxySpec(
+                provider_display_name='my_idp_provider',
+                client_id='my_client_id',
+                client_secret='my_client_secret',
+                oidc_issuer_url='http://192.168.10.10:8888/dex',
+                cookie_secret='kbAEM9opAmuHskQvt0AW8oeJRaOM2BYy5Loba0kZ0SQ=',
+                redirect_url='https://ceph-node:5555/oauth2/callback',
+                certificate_source=cert_source,
+            )
+
+        with with_host(cephadm_module, 'ceph-node'):
+            with with_service(cephadm_module, spec):
+                service = service_registry.get_service(service_type)
+                svc_spec = cephadm_module.spec_store[spec.service_name()].spec
+                daemon_spec = CephadmDaemonDeploySpec(
+                    host='ceph-node',
+                    daemon_id='ceph-node',
+                    service_name=spec.service_name(),
+                    daemon_type=service_type,
+                )
+
+                _, generated_deps = service.generate_config(
+                    DaemonDeployContext(daemon_spec, svc_spec)
+                )
+
+                expected_deps = service.sorted_dependencies(
+                    cephadm_module,
+                    svc_spec,
+                    daemon_spec.daemon_type,
+                )
+
+                assert generated_deps == expected_deps
+                assert f'certificate_source: {cert_source}' in generated_deps
+
     @patch("cephadm.serve.CephadmServe._run_cephadm")
     def test_mgmt_gateway_default_port_is_443_when_unspecified(
         self,
@@ -841,3 +995,54 @@ class TestMgmtGateway:
                 assert 'tcp_ports' in deployed['params']
                 assert deployed['params']['tcp_ports'] == [HTTPS_PORT]
                 assert deployed['meta']['ports'] == [HTTPS_PORT]
+
+
+def test_mgmt_gateway_get_dependencies():
+    from unittest.mock import MagicMock
+    from cephadm.services.mgmt_gateway import MgmtGatewayService
+
+    mgr = MagicMock()
+
+    def daemon(name, ports=None):
+        dd = MagicMock()
+        dd.name.return_value = name
+        dd.ports = ports or []
+        return dd
+
+    def by_service(service_name):
+        return {
+            'prometheus': [daemon('prometheus.a', [9095])],
+            'alertmanager': [daemon('alertmanager.a')],
+            'grafana': [daemon('grafana.a', [3000])],
+            'oauth2-proxy': [daemon('oauth2-proxy.a', [4180])],
+            'mgr': [daemon('mgr.a')],
+        }.get(service_name, [])
+
+    mgr.cache.get_daemons_by_service.side_effect = by_service
+
+    assert MgmtGatewayService.get_dependencies(mgr) == sorted([
+        'prometheus.a:9095',
+        'alertmanager.a',
+        'grafana.a:3000',
+        'oauth2-proxy.a:4180',
+        'mgr.a',
+    ])
+
+
+def test_oauth2_proxy_get_dependencies():
+    from unittest.mock import MagicMock
+    from cephadm.services.oauth2_proxy import OAuth2ProxyService
+
+    mgr = MagicMock()
+    gateway_a = MagicMock()
+    gateway_a.name.return_value = 'mgmt-gateway.a'
+    gateway_a.ports = [29443]
+    gateway_b = MagicMock()
+    gateway_b.name.return_value = 'mgmt-gateway.b'
+    gateway_b.ports = []
+    mgr.cache.get_daemons_by_service.return_value = [gateway_a, gateway_b]
+
+    assert OAuth2ProxyService.get_dependencies(mgr) == [
+        'mgmt-gateway.a:29443',
+        'mgmt-gateway.b',
+    ]

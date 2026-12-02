@@ -42,7 +42,9 @@ RecoverySubRequest::with_pg_interruptible(
   const bool needs_throttle =
     m->get_type() != MSG_OSD_PG_BACKFILL &&
     m->get_type() != MSG_OSD_PG_BACKFILL_REMOVE &&
-    m->get_type() != MSG_OSD_PG_SCAN;
+    m->get_type() != MSG_OSD_PG_SCAN &&
+    m->get_type() != MSG_OSD_PG_PUSH_REPLY &&
+    m->get_type() != MSG_OSD_PG_RECOVERY_DELETE_REPLY;
 
   std::optional<OperationThrottler::ThrottleReleaser> throttle;
   if (needs_throttle) {
@@ -58,7 +60,8 @@ RecoverySubRequest::with_pg_interruptible(
           std::max<int>(pgref->get_average_object_size(), 1),
           static_cast<unsigned>(recovery_prio),
           0,
-          kclass}));
+          kclass},
+        scheduler::throttle_level_t::leaf));
     throttle.emplace(std::move(releaser));
   }
   co_await pgref->get_recovery_backend()->handle_recovery_op(

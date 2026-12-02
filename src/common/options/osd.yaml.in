@@ -51,12 +51,24 @@ options:
 - name: osd_max_backfills
   type: uint
   level: advanced
-  desc: Maximum number of concurrent backfills to or from a single OSD.
-  long_desc: The maximum number of backfills allowed to or from a single OSD. Note
-    that this is applied separately for read and write operations. This setting is
-    automatically reset when the mClock scheduler is used.
+  desc: Maximum number of PGs concurrently backfilling to or from a single OSD.
+  fmt_desc: The maximum number of PGs that may be backfilling into or out of a
+    single OSD at one time. This is a reservation limit, so it caps backfill
+    concurrency (how many PGs move at once), not the rate at which each one moves;
+    for that, see ``osd_recovery_max_active``. Backfill populates a PG on an OSD
+    by scanning its object set and sending the objects the target is missing (used
+    when the PG log cannot drive recovery, e.g. an OSD new to the PG), as opposed
+    to log-based recovery of individual objects.
+    The limit is counted separately for the source (read) and destination (write)
+    side of a backfill. Because an erasure-coded PG must hold a reservation on all
+    of its shards' OSDs at once, wide EC pools are frequently limited by this even
+    when the disks are near-idle.
+  note: This setting is automatically reset when the mClock scheduler is used.
   default: 1
   see_also:
+  - osd_recovery_max_active
+  - osd_recovery_max_active_hdd
+  - osd_recovery_max_active_ssd
   - osd_mclock_override_recovery_settings
   flags:
   - runtime
@@ -71,6 +83,13 @@ options:
     work (e.g., replicating degraded objects).
   default: 0
   with_legacy: true
+- name: osd_pool_migration_retry_interval
+  type: float
+  level: advanced
+  desc: how frequently to retry pool migration reservations after being denied (e.g., due
+    to a full OSD)
+  fmt_desc: The number of seconds to wait before retrying pool migration requests.
+  default: 30
 - name: osd_backfill_retry_interval
   type: float
   level: advanced
@@ -342,9 +361,13 @@ options:
 - name: osd_scrub_min_interval
   type: float
   level: advanced
-  desc: The desired interval between scrubs of a specific PG. Note that this option
-    must be set at the ``global`` scope, or for both ``mgr`` and ``osd``.
+  desc: The desired interval in seconds between scrubs of a specific PG.
+  long_desc: The desired interval in seconds between scrubs of a specific PG.
+    Note that this option must be set at the global scope, or for
+    both mgr and osd.
   fmt_desc: The desired interval in seconds between scrubs of a specific PG.
+    Note that this option must be set at the ``global`` scope, or for
+    both ``mgr`` and ``osd``.
   default: 1_day
   see_also:
   - osd_scrub_max_interval
@@ -352,9 +375,11 @@ options:
 - name: osd_scrub_max_interval
   type: float
   level: advanced
-  desc: Scrub each PG no less often than this interval. Note that this option
+  desc: The maximum interval in seconds for scrubbing each PG.
+  long_desc: Scrub each PG no less often than this interval. Note that this option
+    must be set at the global scope, or for both mgr and osd.
+  fmt_desc: Scrub each PG no less often than this interval. Note that this option
     must be set at the ``global`` scope, or for both ``mgr`` and ``osd``.
-  fmt_desc: The maximum interval in seconds for scrubbing each PG.
   default: 7_day
   see_also:
   - osd_scrub_min_interval
@@ -494,9 +519,13 @@ options:
 - name: osd_deep_scrub_interval
   type: float
   level: advanced
-  desc: Deep scrub each PG (i.e., verify data checksums) at least this often. Note that this option
-    must be set at the ``global`` scope, or for both ``mgr`` and ``osd``.
-  fmt_desc: The interval for "deep" scrubbing (fully reading all data).
+  desc: The interval for "deep" scrubbing (fully reading all data).
+  long_desc: Deep scrub each PG (i.e., verify data checksums) at least this
+    often. Note that this option must be set at the global scope, or for
+    both mgr and osd.
+  fmt_desc: Deep scrub each PG (i.e., verify data checksums) at least this
+    often. Note that this option must be set at the ``global`` scope, or for
+    both ``mgr`` and ``osd``.
   default: 7_day
   with_legacy: true
 - name: osd_deep_scrub_interval_cv
@@ -672,7 +701,7 @@ options:
 - name: osd_class_dir
   type: str
   level: advanced
-  default: @CMAKE_INSTALL_LIBDIR@/rados-classes
+  default: @CMAKE_INSTALL_FULL_LIBDIR@/rados-classes
   fmt_desc: The class path for RADOS class plug-ins.
   with_legacy: true
 - name: osd_open_classes_on_start
@@ -1501,6 +1530,29 @@ options:
   - osd_mclock_max_capacity_iops_ssd
   flags:
   - runtime
+- name: osd_mclock_max_starve_time_hdd
+  type: float
+  level: advanced
+  desc: Maximum time (seconds) the mclock-managed queue is allowed to be
+    starved by the immediate-class queue and other high-priority traffic (raw
+    priority at or above the scheduler's cutoff) before a forced dequeue
+    attempt yields it one turn, on rotational media. Bounds worst-case
+    starvation of mclock-managed classes under sustained high-priority load.
+  long_desc: The default (0.25s) is a starting-point value reasoned from
+    rotational media's own multi-millisecond natural per-op service time.
+    Bounded to a narrow range around that default. Too low erodes the
+    low-latency treatment immediate-class and other high-priority traffic (e.g.
+    client-driven EC subop I/O, peering) depends on; too high silently
+    re-opens the starvation this bound exists to prevent.
+  fmt_desc: Maximum time (seconds) the mclock-managed queue may be starved
+    by the immediate-class and high-priority queues before a forced
+    dequeue attempt, on rotational media.
+  default: 0.25
+  min: 0.1
+  max: 0.5
+  see_also:
+  - osd_op_queue
+  - osd_mclock_profile
 # Set to true for testing.  Users should NOT set this.
 # If set to true even after reading enough shards to
 # decode the object, any error will be reported.
@@ -1526,9 +1578,14 @@ options:
   level: advanced
   desc: Number of simultaneous active recovery operations per OSD (overrides _ssd
     and _hdd if non-zero)
-  fmt_desc: The number of active recovery requests per OSD at one time. More
-    requests will accelerate recovery, but the requests places an
-    increased load on the cluster.
+  fmt_desc: The number of recovery operations (individual object pushes and pulls)
+    that may be in flight at once on a single OSD, summed across all of that OSD's
+    actively recovering and backfilling PGs. Despite the name, this also throttles
+    the data-movement rate of backfill, not just log-based recovery; it governs how
+    fast the active work proceeds, whereas ``osd_max_backfills`` governs how many
+    PGs may be backfilling at once. More operations accelerate recovery and
+    backfill at the cost of higher OSD load; when the disks are not saturated, this
+    is the effective throughput lever.
   note: This value is only used if it is non-zero. Normally it
     is ``0``, which means that the ``hdd`` or ``ssd`` values
     (below) are used, depending on the type of the primary
@@ -1536,6 +1593,7 @@ options:
     This setting is automatically reset when the mClock scheduler is used.
   default: 0
   see_also:
+  - osd_max_backfills
   - osd_recovery_max_active_hdd
   - osd_recovery_max_active_ssd
   - osd_mclock_override_recovery_settings
@@ -1547,11 +1605,14 @@ options:
   level: advanced
   desc: Number of simultaneous active recovery operations per OSD (for rotational
     devices)
-  fmt_desc: The number of active recovery requests per OSD at one time, if the
-    primary device is rotational.
+  fmt_desc: As ``osd_recovery_max_active`` (the number of in-flight
+    recovery/backfill object operations per OSD), applied when
+    ``osd_recovery_max_active`` is ``0`` and the OSD's primary device is
+    rotational (an HDD).
   note: This setting is automatically reset when the mClock scheduler is used.
   default: 3
   see_also:
+  - osd_max_backfills
   - osd_recovery_max_active
   - osd_recovery_max_active_ssd
   - osd_mclock_override_recovery_settings
@@ -1563,11 +1624,14 @@ options:
   level: advanced
   desc: Number of simultaneous active recovery operations per OSD (for non-rotational
     solid state devices)
-  fmt_desc: The number of active recovery requests per OSD at one time, if the
-    primary device is non-rotational (i.e., an SSD).
+  fmt_desc: As ``osd_recovery_max_active`` (the number of in-flight
+    recovery/backfill object operations per OSD), applied when
+    ``osd_recovery_max_active`` is ``0`` and the OSD's primary device is
+    non-rotational (an SSD).
   note: This setting is automatically reset when the mClock scheduler is used.
   default: 10
   see_also:
+  - osd_max_backfills
   - osd_recovery_max_active
   - osd_recovery_max_active_hdd
   - osd_mclock_override_recovery_settings

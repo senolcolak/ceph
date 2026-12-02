@@ -14,6 +14,14 @@ add_executable(unittest_mds_sessionfilter
 add_ceph_unittest(unittest_mds_sessionfilter)
 target_link_libraries(unittest_mds_sessionfilter mds osdc ceph-common global ${BLKID_LIBRARIES})
 
+# unittest_mds_capability
+add_executable(unittest_mds_capability
+  TestCapability.cc
+  $<TARGET_OBJECTS:unit-main>
+  )
+add_ceph_unittest(unittest_mds_capability)
+target_link_libraries(unittest_mds_capability mds osdc ceph-common global ${BLKID_LIBRARIES})
+
 # unittest_mds_quiesce_db
 add_executable(unittest_mds_quiesce_db
   TestQuiesceDb.cc
@@ -31,3 +39,11 @@ add_executable(unittest_mds_quiesce_agent
 )
 add_ceph_unittest(unittest_mds_quiesce_agent)
 target_link_libraries(unittest_mds_quiesce_agent ceph-common global)
+
+# unittest_mds_standby_affinity
+add_executable(unittest_mds_standby_affinity
+  TestStandbyAffinity.cc
+  $<TARGET_OBJECTS:unit-main>
+)
+add_ceph_unittest(unittest_mds_standby_affinity)
+target_link_libraries(unittest_mds_standby_affinity mds ceph-common global ${BLKID_LIBRARIES})

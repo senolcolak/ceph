@@ -8,6 +8,7 @@ import { NgbDropdownModule, NgbTooltipModule } from '@ng-bootstrap/ng-bootstrap'
 import _ from 'lodash';
 
 import { ComponentsModule } from '~/app/shared/components/components.module';
+import { TableStatus } from '~/app/shared/classes/table-status';
 import { CellTemplate } from '~/app/shared/enum/cell-template.enum';
 import { CdTableColumnFilter } from '~/app/shared/models/cd-table-column-filter';
 import { CdTableFetchDataContext } from '~/app/shared/models/cd-table-fetch-data-context';
@@ -16,7 +17,7 @@ import { PipesModule } from '~/app/shared/pipes/pipes.module';
 import { configureTestBed } from '~/testing/unit-test-helper';
 import { TablePaginationComponent } from '../table-pagination/table-pagination.component';
 import { TableComponent } from './table.component';
-import { TableModule } from 'carbon-components-angular';
+import { ButtonModule, TableModule } from 'carbon-components-angular';
 import { NO_ERRORS_SCHEMA } from '@angular/core';
 
 describe('TableComponent', () => {
@@ -35,6 +36,19 @@ describe('TableComponent', () => {
     return data;
   };
 
+  // Minimal accessible name computation: aria-labelledby, then aria-label, then text content.
+  const getAccessibleName = (element: HTMLElement): string => {
+    const labelledBy = element.getAttribute('aria-labelledby');
+    if (labelledBy) {
+      return labelledBy
+        .split(' ')
+        .map((id) => document.getElementById(id)?.textContent ?? '')
+        .join(' ')
+        .trim();
+    }
+    return (element.getAttribute('aria-label') ?? element.textContent ?? '').trim();
+  };
+
   const clearLocalStorage = () => {
     component.localStorage.clear();
   };
@@ -50,6 +64,7 @@ describe('TableComponent', () => {
       NgbDropdownModule,
       PipesModule,
       TableModule,
+      ButtonModule,
       NgbTooltipModule
     ],
     schemas: [NO_ERRORS_SCHEMA]
@@ -321,6 +336,14 @@ describe('TableComponent', () => {
       expect(component.stagedCustomFilters[1]).toEqual({ id: 2, key: '', value: '' });
     });
 
+    it('should empty the textboxes when removing last item', () => {
+      component.addCustomFilter();
+      component.stagedCustomFilters[0] = { id: 0, key: 'foo', value: 'bar' };
+
+      component.removeCustomFilter(0);
+      expect(component.stagedCustomFilters[0]).toEqual({ id: 0, key: '', value: '' });
+    });
+
     it('should emit custom filters on submit', () => {
       component.addCustomFilter();
       component.stagedCustomFilters[0] = { id: 0, key: 'foo', value: 'bar' };
@@ -328,6 +351,30 @@ describe('TableComponent', () => {
       expect(component.customFilterChange.emit).toHaveBeenCalledWith([
         { id: 0, key: 'foo', value: 'bar' }
       ]);
+    });
+
+    it('should emit custom filters on clearing all filters', () => {
+      component.addCustomFilter();
+      component.stagedCustomFilters[0] = { id: 0, key: 'foo', value: 'bar' };
+      component.onClearFilters();
+      expect(component.customFilterChange.emit).toHaveBeenCalledWith([]);
+    });
+
+    it('should disable the apply button if any of the staged filters are invalid', () => {
+      component.addCustomFilter();
+      component.stagedCustomFilters[0] = { id: 0, key: 'foo', value: '' };
+      expect(component.isApplyFilterDisabled).toBe(true);
+    });
+
+    it('should not disable the apply button if all of the staged filters are valid or empty', () => {
+      component.addCustomFilter();
+      component.stagedCustomFilters[0] = { id: 0, key: 'foo', value: 'bar' };
+      expect(component.isApplyFilterDisabled).toBe(false);
+
+      component.removeCustomFilter(0);
+      component.addCustomFilter();
+      component.stagedCustomFilters[0] = { id: 0, key: '', value: '' };
+      expect(component.isApplyFilterDisabled).toBe(false);
     });
   });
 
@@ -443,6 +490,27 @@ describe('TableComponent', () => {
       expectSearch('arraycolumn:1 arraycolumn:2', [{ a: 1, b: [1, 2] }]);
     });
 
+    it('should search using column searchFormatter', () => {
+      component.localColumns = [
+        { prop: 'a', name: 'Index' },
+        {
+          prop: 'b',
+          name: 'OSDs',
+          searchFormatter: (value: number[]) => value.map((id) => `osd.${id}`).join(' ')
+        }
+      ];
+      component.data = [
+        { a: 1, b: [12] },
+        { a: 2, b: [34] }
+      ];
+      expectSearch('osd.12', [{ a: 1, b: [12] }]);
+      expectSearch('osd', [
+        { a: 1, b: [12] },
+        { a: 2, b: [34] }
+      ]);
+      expectSearch('34', [{ a: 2, b: [34] }]);
+    });
+
     it('should search with spaces', () => {
       const expectedResult = [{ a: 2, b: 20, c: false }];
       expectSearch(`'Index times ten':20`, expectedResult);
@@ -487,6 +555,23 @@ describe('TableComponent', () => {
       component.search = '3';
       component.updateFilter();
       expect(component.rows?.length).toBeFalsy();
+    });
+
+    it('should show search-specific empty state when a search term has no matches', () => {
+      component.searchEmptyStateTitle = 'No matching results';
+      component.searchEmptyStateMessage = 'No records match the current search criteria.';
+      component.search = 'does-not-exist';
+      component.updateFilter();
+
+      expect(component.rows).toEqual([]);
+      expect(component.displayedEmptyStateTitle).toBe('No matching results');
+      expect(component.displayedEmptyStateMessage).toBe(
+        'No records match the current search criteria.'
+      );
+
+      component.onClearSearch();
+      expect(component.displayedEmptyStateTitle).toBe(component.emptyStateTitle);
+      expect(component.displayedEmptyStateMessage).toBe(component.emptyStateMessage);
     });
   });
 
@@ -572,6 +657,20 @@ describe('TableComponent', () => {
         component.toggleColumn(column);
         expect(column.isHidden).toBeFalsy();
       }
+    });
+
+    it('should emit columnVisibilityChange when a column is toggled', () => {
+      const emitSpy = jest.spyOn(component.columnVisibilityChange, 'emit');
+      const column = component.columns[0];
+      component.toggleColumn(column);
+      expect(emitSpy).toHaveBeenCalledWith(column);
+    });
+
+    it('should pass the visible columns to the fetch data context', () => {
+      const fetchSpy = jest.spyOn(component.fetchData, 'emit');
+      component.reloadData();
+      const context = fetchSpy.mock.calls[0][0] as CdTableFetchDataContext;
+      expect(context.visibleColumns).toEqual(component.visibleColumns.map((c) => c.prop));
     });
 
     afterEach(() => {
@@ -788,6 +887,51 @@ describe('TableComponent', () => {
     });
   });
 
+  describe('column toggle button', () => {
+    const getColumnToggleButton = () =>
+      fixture.debugElement.query(By.css('[data-testid="column-toggle-button"]'));
+
+    it('should show the column toggle button by default', () => {
+      expect(component.showColumnToggle).toBe(true);
+      expect(getColumnToggleButton()).not.toBeNull();
+    });
+
+    it('should hide the column toggle button when showColumnToggle is false', () => {
+      fixture.componentRef.setInput('showColumnToggle', false);
+      fixture.detectChanges();
+      expect(getColumnToggleButton()).toBeNull();
+    });
+
+    it('should have an accessible name', () => {
+      expect(getAccessibleName(getColumnToggleButton().nativeElement)).toBe('Show or hide columns');
+    });
+  });
+
+  describe('refresh button', () => {
+    const getRefreshButton = () =>
+      fixture.debugElement.query(By.css('[data-testid="refresh-button"]'));
+
+    beforeEach(() => {
+      component.fetchData.subscribe(() => {});
+    });
+
+    it('should be named "Refresh" when the status has no message', () => {
+      component.status = new TableStatus();
+      fixture.detectChanges();
+      expect(getAccessibleName(getRefreshButton().nativeElement.querySelector('button'))).toBe(
+        'Refresh'
+      );
+    });
+
+    it('should be named after the status message when there is one', () => {
+      component.status = new TableStatus('danger', 'Failed to load data.');
+      fixture.detectChanges();
+      expect(getAccessibleName(getRefreshButton().nativeElement.querySelector('button'))).toBe(
+        'Failed to load data.'
+      );
+    });
+  });
+
   describe('useCustomClass', () => {
     beforeEach(() => {
       component.customCss = {
@@ -800,7 +944,7 @@ describe('TableComponent', () => {
 
     it('should throw an error if custom classes are not set', () => {
       component.customCss = undefined;
-      expect(() => component.useCustomClass('active')).toThrowError('Custom classes are not set!');
+      expect(() => component.useCustomClass('active')).toThrow('Custom classes are not set!');
     });
 
     it('should not return any class', () => {

@@ -4,6 +4,8 @@
 #include <errno.h>
 #include <fnmatch.h>
 
+#include <algorithm>
+
 #include <boost/algorithm/string/predicate.hpp>
 #include <boost/algorithm/string.hpp>
 #include <fstream>
@@ -289,23 +291,42 @@ int TokenEnvelope::parse(const DoutPrefixProvider *dpp,
  * Maybe one day we'll have the parser find this in Keystone replies.
  * But for now, we use the confguration to augment the list of roles.
  */
-void TokenEnvelope::update_roles(const std::vector<std::string> & admin,
-                                 const std::vector<std::string> & reader)
+void TokenEnvelope::update_roles(const std::vector<std::string> & plain,
+                                 const std::vector<std::string> & admin,
+                                 const std::vector<std::string> & system_reader,
+                                 const std::vector<std::string> & project_reader,
+                                 const std::vector<std::string> & implicit_deny)
 {
-  for (auto& iter: roles) {
-    for (const auto& r : admin) {
-      if (fnmatch(r.c_str(), iter.name.c_str(), 0) == 0) {
-        iter.is_admin = true;
-        break;
+  auto contains = [](const std::vector<std::string>& list, const std::string& name) {
+    for (const auto& r: list) {
+      if (fnmatch(r.c_str(), name.c_str(), 0) == 0) {
+        return true;
       }
     }
-    for (const auto& r : reader) {
-      if (fnmatch(r.c_str(), iter.name.c_str(), 0) == 0) {
-        iter.is_reader = true;
-        break;
-      }
+    return false;
+  };
+
+  // nullopt = no accepted role yet
+  perm_tier.reset();
+  for (auto& role: roles) {
+    role.is_admin = contains(admin, role.name);
+    role.is_system_reader = contains(system_reader, role.name);
+
+    std::optional<uint32_t> tier;
+    if      (role.is_admin)                       tier = RGW_PERM_FULL_CONTROL;
+    else if (contains(project_reader, role.name)) tier = RGW_PERM_READ | RGW_PERM_READ_ACP;
+    else if (contains(implicit_deny, role.name))  tier = RGW_PERM_NONE;
+    else if (contains(plain, role.name))          tier = RGW_PERM_FULL_CONTROL;
+
+    if(tier){
+      perm_tier = std::max(perm_tier.value_or(RGW_PERM_NONE), *tier);
     }
   }
+}
+
+uint32_t TokenEnvelope::effective_perm_mask() const
+{
+  return perm_tier.value_or(RGW_PERM_NONE);
 }
 
 bool TokenCache::find(const std::string& token_id,
@@ -466,6 +487,13 @@ void rgw::keystone::TokenEnvelope::Role::decode_json(JSONObj *obj)
   JSONDecoder::decode_json("name", name, obj, true);
 }
 
+void rgw::keystone::TokenEnvelope::ApplicationCredential::AccessRule::decode_json(JSONObj *obj)
+{
+  JSONDecoder::decode_json("service", service, obj);
+  JSONDecoder::decode_json("method", method, obj);
+  JSONDecoder::decode_json("path", path, obj);
+}
+
 void rgw::keystone::TokenEnvelope::Domain::decode_json(JSONObj *obj)
 {
   JSONDecoder::decode_json("id", id, obj, true);
@@ -486,11 +514,20 @@ void rgw::keystone::TokenEnvelope::User::decode_json(JSONObj *obj)
   JSONDecoder::decode_json("domain", domain, obj);
 }
 
+void rgw::keystone::TokenEnvelope::CatalogService::decode_json(JSONObj *obj)
+{
+  JSONDecoder::decode_json("type", type, obj, true);
+}
+
 void rgw::keystone::TokenEnvelope::ApplicationCredential::decode_json(JSONObj *obj)
 {
   JSONDecoder::decode_json("id", id, obj, true);
   JSONDecoder::decode_json("name", name, obj, true);
   JSONDecoder::decode_json("restricted", restricted, obj, true);
+  // Optional. The std::optional decoder leaves access_rules with no value
+  // when the field is absent and emplaces a (possibly empty) vector when
+  // present.
+  JSONDecoder::decode_json("access_rules", access_rules, obj, false);
 }
 
 void rgw::keystone::TokenEnvelope::decode(JSONObj* const root_obj)
@@ -501,8 +538,9 @@ void rgw::keystone::TokenEnvelope::decode(JSONObj* const root_obj)
   JSONDecoder::decode_json("expires_at", expires_iso8601, root_obj, true);
   JSONDecoder::decode_json("roles", roles, root_obj, true);
   JSONDecoder::decode_json("project", project, root_obj, true);
+  JSONDecoder::decode_json("catalog", catalog, root_obj, false);
 
-  // Optional application_credential field (only present for app cred auth)
+  // Optional, only present for application-credential authentication.
   ApplicationCredential tmp_app_cred;
   if (JSONDecoder::decode_json("application_credential", tmp_app_cred, root_obj, false)) {
     app_cred = std::move(tmp_app_cred);

@@ -25,12 +25,15 @@
   #userSizeTpl
   let-row="data.row"
 >
-  <cd-usage-bar
-    *ngIf="row.user_quota.max_size > 0 && row.user_quota.enabled; else noSizeQuota"
-    [total]="row.user_quota.max_size"
-    [used]="row.stats.size_actual"
-  >
-  </cd-usage-bar>
+  @if (row.user_quota.max_size > 0 && row.user_quota.enabled) {
+    <cd-usage-bar
+      [total]="row.user_quota.max_size"
+      [used]="row.stats.size_actual"
+    >
+    </cd-usage-bar>
+  } @else {
+    <ng-container i18n>No Limit</ng-container>
+  }
 
   <ng-template
     #noSizeQuota
@@ -43,13 +46,16 @@
   #userObjectTpl
   let-row="data.row"
 >
-  <cd-usage-bar
-    *ngIf="row.user_quota.max_objects > 0 && row.user_quota.enabled; else noObjectQuota"
-    [total]="row.user_quota.max_objects"
-    [used]="row.stats.num_objects"
-    [isBinary]="false"
-  >
-  </cd-usage-bar>
+  @if (row.user_quota.max_objects > 0 && row.user_quota.enabled) {
+    <cd-usage-bar
+      [total]="row.user_quota.max_objects"
+      [used]="row.stats.num_objects"
+      [isBinary]="false"
+    >
+    </cd-usage-bar>
+  } @else {
+    <ng-container i18n>No Limit</ng-container>
+  }
 
   <ng-template
     #noObjectQuota
@@ -76,11 +82,22 @@
         [align]="'top'"
         i18n-description
       >
-        <svg
-          [cdsIcon]="icons.userAccessLocked"
-          [size]="icons.size16"
-          class="account-root-icon"
-        ></svg>
+        <cd-icon
+          type="userAccessLocked"
+          customClass="cds-ml-3"
+        ></cd-icon>
+      </cds-tooltip>
+    }
+    @if (row.system) {
+      <cds-tooltip
+        [description]="'System user'"
+        [align]="'top'"
+        i18n-description
+      >
+        <cd-icon
+          type="userAdmin"
+          customClass="cds-ml-3"
+        ></cd-icon>
       </cds-tooltip>
     }
   </div>

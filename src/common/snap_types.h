@@ -1,14 +1,15 @@
 #ifndef __CEPH_SNAP_TYPES_H
 #define __CEPH_SNAP_TYPES_H
 
+#include <iosfwd>
+#include <list>
+#include <vector>
+
+#include "include/ceph_fs.h" // for struct ceph_mds_snap_realm
+#include "include/encoding.h" // for WRITE_CLASS_ENCODER
 #include "include/object.h" // for struct snapid_t
 #include "include/utime.h"
 #include "include/fs_types.h" // for struct inodeno_t
-
-#include <fmt/core.h> // for FMT_VERSION
-#if FMT_VERSION >= 90000
-#include <fmt/ostream.h>
-#endif
 
 namespace ceph {
 class Formatter;
@@ -50,14 +51,13 @@ WRITE_CLASS_ENCODER(SnapRealmInfo)
 struct SnapRealmInfoNew {
   SnapRealmInfo info;
   utime_t last_modified;
-  uint64_t change_attr;
-  uint32_t flags;
+  uint64_t change_attr = 0;
+  uint32_t flags = 0;
   enum {
     SNAPDIR_VISIBILITY = 4,
   };
 
-  SnapRealmInfoNew() {
-  }
+  SnapRealmInfoNew() = default;
 
   SnapRealmInfoNew(const SnapRealmInfo &info_, utime_t last_modified_, uint64_t change_attr_, __u32 flags_) {
     // FIPS zeroization audit 20191115: this memset is not security related.
@@ -103,9 +103,5 @@ struct SnapContext {
 WRITE_CLASS_ENCODER(SnapContext)
 
 std::ostream& operator<<(std::ostream& out, const SnapContext& snapc);
-
-#if FMT_VERSION >= 90000
-template <> struct fmt::formatter<SnapContext> : fmt::ostream_formatter {};
-#endif
 
 #endif

@@ -14,16 +14,19 @@
  */
 
 #include "ECCommon.h"
+#include "osd_perf_counters.h"
 
 #include <iostream>
 #include <sstream>
 #include <ranges>
+#include <expected>
 #include <fmt/ostream.h>
 
 #include "ECInject.h"
 #include "messages/MOSDECSubOpWrite.h"
 #include "messages/MOSDECSubOpRead.h"
 #include "common/debug.h"
+#include "crush/CrushWrapper.h"
 #include "ECMsgTypes.h"
 #include "PGLog.h"
 #include "osd_tracer.h"
@@ -52,6 +55,15 @@ using ceph::bufferlist;
 using ceph::bufferptr;
 using ceph::ErasureCodeInterfaceRef;
 using ceph::Formatter;
+
+bool ECCommon::is_cross_zone(ECListener *parent,
+                             const ECUtil::stripe_info_t &sinfo,
+                             pg_shard_t peer)
+{
+  return sinfo.get_shard_zone(parent->whoami_shard().shard) !=
+         sinfo.get_shard_zone(peer.shard);
+}
+
 
 static ostream &_prefix(std::ostream *_dout,
                         ECCommon::RMWPipeline const *rmw_pipeline) {
@@ -138,10 +150,12 @@ ECCommon::ReadPipeline::get_readable_writable_shard_id_sets() {
   shard_id_set writable;
 
   for (auto &&pg_shard: get_parent()->get_acting_shards()) {
-    readable.insert(pg_shard.shard);
+    readable.insert(sinfo.get_rel_shard(pg_shard.shard));
   }
 
-  writable = get_parent()->get_acting_recovery_backfill_shard_id_set();
+  for (auto shard: get_parent()->get_acting_recovery_backfill_shard_id_set()) {
+    writable.insert(sinfo.get_rel_shard(shard));
+  }
   return std::make_pair(std::move(readable), std::move(writable));
 }
 
@@ -150,67 +164,175 @@ void ECCommon::ReadPipeline::get_all_avail_shards(
     shard_id_set &have,
     shard_id_map<pg_shard_t> &shards,
     const bool for_recovery,
+    int local_zone,
+    bool allow_remote_zone,
     const std::optional<set<pg_shard_t>> &error_shards) {
-  for (auto &&pg_shard: get_parent()->get_acting_shards()) {
-    dout(10) << __func__ << ": checking acting " << pg_shard << dendl;
-    const pg_missing_t &missing = get_parent()->get_shard_missing(pg_shard);
-    if (error_shards && error_shards->contains(pg_shard)) {
-      continue;
+  // get_parent()->get_acting_shards() (and the backfill/missing_loc
+  // containers below) are ordered purely by OSD id, with no zone
+  // weighting. To make sure a locally-available copy of a relative shard
+  // is never displaced by a remote copy, the acting, backfill and
+  // missing_loc candidates are considered in two passes: every local-zone
+  // candidate first, and only then - and only when allow_remote_zone is
+  // set - remote-zone candidates, to fill relative shards still missing.
+  for (bool remote_pass : {false, true}) {
+    if (remote_pass && !allow_remote_zone) {
+      break;
     }
-    const shard_id_t &shard = pg_shard.shard;
+    for (auto &&pg_shard: get_parent()->get_acting_shards()) {
+      const auto [rel_shard, zone] = sinfo.get_rel_shard_and_zone(pg_shard.shard);
+      const bool is_local = zone == local_zone;
+      if (remote_pass == is_local) {
+        // First sub-pass only considers local-zone shards; second
+        // sub-pass (remote_pass) only considers remote-zone ones.
+        continue;
+      }
+      dout(10) << __func__ << ": checking acting " << pg_shard
+               << " (rel_shard=" << rel_shard << ")" << dendl;
+      const pg_missing_t &missing = get_parent()->get_shard_missing(pg_shard);
+      if (error_shards && error_shards->contains(pg_shard)) {
+        dout(10) << __func__ << ": skipping acting " << pg_shard
+                 << " (rel_shard=" << rel_shard << ") - in error_shards" << dendl;
+        continue;
+      }
 #ifndef WITH_CRIMSON
-    if (cct->_conf->bluestore_debug_inject_read_err &&
-      ECInject::test_read_error1(ghobject_t(hoid, ghobject_t::NO_GEN, shard))) {
-      dout(0) << __func__ << " Error inject - Missing shard " << shard << dendl;
+      if (cct->_conf->bluestore_debug_inject_read_err &&
+        ECInject::test_read_error1(ghobject_t(hoid, ghobject_t::NO_GEN, rel_shard))) {
+        dout(0) << __func__ << " Error inject - Missing shard " << rel_shard << dendl;
+        continue;
+      }
+#endif
+      if (!missing.is_missing(hoid)) {
+        if (have.contains(rel_shard)) {
+          ceph_assert(allow_remote_zone);
+          // With zones, multiple pg_shards can map to the same relative
+          // shard. Skip if we already have this relative shard.
+          dout(10) << __func__ << ": skipping acting " << pg_shard
+                   << " (rel_shard=" << rel_shard << ") - already have this shard" << dendl;
+          continue;
+        }
+        dout(10) << __func__ << ": adding acting " << pg_shard
+                 << " (rel_shard=" << rel_shard << ") - object not missing" << dendl;
+        have.insert(rel_shard);
+        ceph_assert(!shards.contains(rel_shard));
+        shards.insert(rel_shard, pg_shard);
+      } else {
+        dout(10) << __func__ << ": skipping acting " << pg_shard
+                 << " (rel_shard=" << rel_shard << ") - object is missing" << dendl;
+      }
+    }
+
+    if (!for_recovery) {
       continue;
     }
-#endif
-    if (!missing.is_missing(hoid)) {
-      ceph_assert(!have.contains(shard));
-      have.insert(shard);
-      ceph_assert(!shards.contains(shard));
-      shards.insert(shard, pg_shard);
-    }
-  }
 
-  if (for_recovery) {
     for (auto &&pg_shard: get_parent()->get_backfill_shards()) {
       if (error_shards && error_shards->contains(pg_shard)) {
+        dout(10) << __func__ << ": skipping backfill " << pg_shard
+                 << " - in error_shards" << dendl;
         continue;
       }
-      const shard_id_t &shard = pg_shard.shard;
-      if (have.contains(shard)) {
-        ceph_assert(shards.contains(shard));
+      const auto [rel_shard, zone] = sinfo.get_rel_shard_and_zone(pg_shard.shard);
+      const bool is_local = zone == local_zone;
+      if (remote_pass == is_local) {
         continue;
       }
-      dout(10) << __func__ << ": checking backfill " << pg_shard << dendl;
-      ceph_assert(!shards.count(shard));
+      if (have.contains(rel_shard)) {
+        ceph_assert(shards.contains(rel_shard));
+        dout(10) << __func__ << ": skipping backfill " << pg_shard
+                 << " (rel_shard=" << rel_shard << ") - already have this shard" << dendl;
+        continue;
+      }
+      dout(10) << __func__ << ": checking backfill " << pg_shard
+               << " (rel_shard=" << rel_shard << ")" << dendl;
+      ceph_assert(!shards.count(rel_shard));
       const pg_info_t &info = get_parent()->get_shard_info(pg_shard);
       if (hoid < info.last_backfill &&
         !get_parent()->get_shard_missing(pg_shard).is_missing(hoid)) {
-        have.insert(shard);
-        shards.insert(shard, pg_shard);
+        dout(10) << __func__ << ": adding backfill " << pg_shard
+                 << " (rel_shard=" << rel_shard << ") - hoid < last_backfill and not missing" << dendl;
+        have.insert(rel_shard);
+        shards.insert(rel_shard, pg_shard);
+      } else {
+        dout(10) << __func__ << ": skipping backfill " << pg_shard
+                 << " (rel_shard=" << rel_shard << ") - hoid=" << hoid
+                 << " last_backfill=" << info.last_backfill
+                 << " is_missing=" << get_parent()->get_shard_missing(pg_shard).is_missing(hoid) << dendl;
       }
     }
 
     auto miter = get_parent()->get_missing_loc_shards().find(hoid);
-    if (miter != get_parent()->get_missing_loc_shards().end()) {
-      for (auto &&pg_shard: miter->second) {
-        dout(10) << __func__ << ": checking missing_loc " << pg_shard << dendl;
-        if (const auto m = get_parent()->maybe_get_shard_missing(pg_shard)) {
-          ceph_assert(!m->is_missing(hoid));
-        }
-        if (error_shards && error_shards->contains(pg_shard)) {
-          continue;
-        }
-        have.insert(pg_shard.shard);
-        shards.insert(pg_shard.shard, pg_shard);
+    if (miter == get_parent()->get_missing_loc_shards().end()) {
+      continue;
+    }
+    for (auto &&pg_shard: miter->second) {
+
+      dout(10) << __func__ << ": checking missing_loc " << pg_shard << dendl;
+      if (const auto m = get_parent()->maybe_get_shard_missing(pg_shard)) {
+        ceph_assert(!m->is_missing(hoid));
       }
+      if (error_shards && error_shards->contains(pg_shard)) {
+        dout(10) << __func__ << ": skipping missing_loc " << pg_shard
+                 << " - in error_shards" << dendl;
+        continue;
+      }
+      const auto [rel_shard, zone] = sinfo.get_rel_shard_and_zone(pg_shard.shard);
+      const bool is_local = zone == local_zone;
+      if (remote_pass == is_local) {
+        continue;
+      }
+      if (have.contains(rel_shard)) {
+        dout(10) << __func__ << ": skipping missing_loc " << pg_shard
+                 << " (rel_shard=" << rel_shard << ") - already have this shard" << dendl;
+        continue;
+      }
+      dout(10) << __func__ << ": adding missing_loc " << pg_shard
+               << " (rel_shard=" << rel_shard << ")" << dendl;
+      have.insert(rel_shard);
+      shards.insert(rel_shard, pg_shard);
     }
   }
 }
 
-int ECCommon::ReadPipeline::get_min_avail_to_read_shards(
+std::expected<std::tuple<shard_id_set, shard_id_map<pg_shard_t>, shard_id_set>, int>
+ECCommon::ReadPipeline::select_shards_for_read(
+    const hobject_t &hoid,
+    const shard_id_set &want,
+    bool for_recovery,
+    bool allow_remote_zone,
+    const std::optional<set<pg_shard_t>> &error_shards)
+{
+  shard_id_set have;
+  shard_id_map<pg_shard_t> shards(sinfo.get_k_plus_m());
+  auto zone = sinfo.get_shard_zone(get_parent()->whoami_shard().shard);
+  get_all_avail_shards(hoid, have, shards, for_recovery, zone, allow_remote_zone, error_shards);
+
+  shard_id_set need_set;
+
+  int r = 0;
+  auto kth_iter = want.find_nth(sinfo.get_k());
+  if (kth_iter != want.end()) {
+    // If we support partial reads, we are making the assumption that only
+    // K shards need to be read to recover data.  We opt here for minimising
+    // the number of reads over minimising the amount of parity calculations
+    // that are needed.
+    shard_id_set want_for_plugin = want;
+    shard_id_t kth = *kth_iter;
+    want_for_plugin.erase_range(kth, sinfo.get_k_plus_m() - (int)kth);
+    r = ec_impl->minimum_to_decode(want_for_plugin, have, need_set);
+  } else {
+    r = ec_impl->minimum_to_decode(want, have, need_set);
+  }
+
+  if (r < 0) {
+    dout(20) << "minimum_to_decode_failed r: " << r << " want: " << want
+      << " have: " << have << " need: " << need_set << dendl;
+    return std::unexpected(r);
+  }
+
+  return std::make_tuple(std::move(have), std::move(shards), std::move(need_set));
+}
+
+int ECCommon::ReadPipeline::  get_min_avail_to_read_shards(
     const hobject_t &hoid,
     bool for_recovery,
     bool do_redundant_reads,
@@ -223,54 +345,23 @@ int ECCommon::ReadPipeline::get_min_avail_to_read_shards(
     dout(10) << __func__ << " empty read" << dendl;
     return 0;
   }
-
-  shard_id_set have;
-  shard_id_map<pg_shard_t> shards(sinfo.get_k_plus_m());
-
-  get_all_avail_shards(hoid, have, shards, for_recovery, error_shards);
-
-  std::unique_ptr<shard_id_map<vector<pair<int, int>>>> need_sub_chunks =
-      nullptr;
-  if (sinfo.supports_sub_chunks()) {
-    need_sub_chunks = std::make_unique<shard_id_map<vector<pair<int, int>>>>(
-      sinfo.get_k_plus_m());
-  }
-  shard_id_set need_set;
   shard_id_set want;
-
   read_request.shard_want_to_read.populate_shard_id_set(want);
 
-  int r = 0;
-  auto kth_iter = want.find_nth(sinfo.get_k());
-  if (kth_iter != want.end()) {
-    // If we support partial reads, we are making the assumption that only
-    // K shards need to be read to recover data.  We opt here for minimising
-    // the number of reads over minimising the amount of parity calculations
-    // that are needed.
-    shard_id_set want_for_plugin = want;
-    shard_id_t kth = *kth_iter;
-    want_for_plugin.erase_range(kth, sinfo.get_k_plus_m() - (int)kth);
-    r = ec_impl->minimum_to_decode(want_for_plugin, have, need_set,
-                                     need_sub_chunks.get());
-  } else {
-    r = ec_impl->minimum_to_decode(want, have, need_set,
-                                     need_sub_chunks.get());
+  // Try to get shards from local zone first, fall back to remote zone if
+  // needed: also with one zone, as a pool that had more keeps their strays
+  auto result = select_shards_for_read(hoid, want, for_recovery, false, error_shards);
+  if (!result) {
+    result = select_shards_for_read(hoid, want, for_recovery, true, error_shards);
+  }
+  if (!result) {
+    return result.error();
   }
 
-  if (r < 0) {
-    dout(20) << "minimum_to_decode_failed r: " << r << "want: " << want
-      << " have: " << have << " need: " << need_set << dendl;
-    return r;
-  }
+  // Extract the values from the expected result
+  auto& [have, shards, need_set] = result.value();
 
   if (do_redundant_reads) {
-    if (need_sub_chunks) {
-      vector<pair<int, int>> subchunks_list;
-      subchunks_list.push_back(make_pair(0, ec_impl->get_sub_chunk_count()));
-      for (auto &&i: have) {
-        (*need_sub_chunks)[i] = subchunks_list;
-      }
-    }
     need_set.insert(have);
   }
 
@@ -308,9 +399,6 @@ int ECCommon::ReadPipeline::get_min_avail_to_read_shards(
     shard_id_t shard_id(shard);
     extent_set extents = extra_extents;
     shard_read_t shard_read;
-    if (need_sub_chunks) {
-      shard_read.subchunk = need_sub_chunks->at(shard_id);
-    }
     shard_read.pg_shard = shards[shard_id];
 
     if (read_request.shard_want_to_read.contains(shard)) {
@@ -462,30 +550,38 @@ int ECCommon::ReadPipeline::ensure_primary_shard_for_omap(
     }
   }
 
-  // No suitable shard exists in shard_reads, need to add one
-  shard_id_set have;
-  shard_id_map<pg_shard_t> pg_shards(sinfo.get_k_plus_m());
-  get_all_avail_shards(hoid, have, pg_shards, for_recovery, error_shards);
-  for (auto shard : have) {
-    if (!sinfo.is_nonprimary_shard(shard)) {
-      // Check if this shard has clean omap
-      if (for_recovery) {
-        const pg_missing_t &missing = get_parent()->get_shard_missing(pg_shards[shard]);
-        auto miter = missing.get_items().find(hoid);
-        if (miter != missing.get_items().end() && miter->second.clean_regions.omap_is_dirty()) {
-          dout(20) << __func__ << ": skipping shard " << shard
-                   << " for " << hoid << " due to dirty omap" << dendl;
-          continue;
+  // No suitable shard exists in shard_reads, need to add one. Mirror the
+  // local-zone-first, remote-zone-fallback pattern used by
+  // select_shards_for_read()/get_min_avail_to_read_shards(): try the
+  // primary's own zone first, and only if that has no primary-capable
+  // shard with clean omap, retry allowing remote zones.
+  const int local_zone = sinfo.get_shard_zone(get_parent()->whoami_shard().shard);
+  for (bool allow_remote_zone : {false, true}) {
+    shard_id_set have;
+    shard_id_map<pg_shard_t> pg_shards(sinfo.get_k_plus_m());
+    get_all_avail_shards(hoid, have, pg_shards, for_recovery, local_zone,
+                          allow_remote_zone, error_shards);
+    for (auto shard : have) {
+      if (!sinfo.is_nonprimary_shard(shard)) {
+        // Check if this shard has clean omap
+        if (for_recovery) {
+          const pg_missing_t &missing = get_parent()->get_shard_missing(pg_shards[shard]);
+          auto miter = missing.get_items().find(hoid);
+          if (miter != missing.get_items().end() && miter->second.clean_regions.omap_is_dirty()) {
+            dout(20) << __func__ << ": skipping shard " << shard
+                     << " for " << hoid << " due to dirty omap" << dendl;
+            continue;
+          }
         }
+
+        // Found a suitable shard, add it to shard_reads
+        shard_read_t shard_read;
+        shard_read.pg_shard = pg_shards[shard];
+        read_request.shard_reads.insert(shard, shard_read);
+        dout(20) << __func__ << ": added shard " << shard
+                 << " for omap read of " << hoid << dendl;
+        return 0;
       }
-      
-      // Found a suitable shard, add it to shard_reads
-      shard_read_t shard_read;
-      shard_read.pg_shard = pg_shards[shard];
-      read_request.shard_reads.insert(shard, shard_read);
-      dout(20) << __func__ << ": added shard " << shard
-               << " for omap read of " << hoid << dendl;
-      return 0;
     }
   }
 
@@ -561,14 +657,10 @@ void ECCommon::ReadPipeline::do_read_op(ReadOp &rop) {
         need_omap_header = false;
         need_omap_keys = false;
       }
-      if (shard_read.subchunk) {
-        messages[shard_read.pg_shard].subchunks[hoid] = *shard_read.subchunk;
-        reads_sent = true;
-      } else {
-        static const std::vector default_sub_chunk = {make_pair(0, 1)};
-        messages[shard_read.pg_shard].subchunks[hoid] = default_sub_chunk;
-        reads_sent = true;
-      }
+      // Sub-chunks are not supported, but replicas running older code
+      // require a whole-chunk sub-chunk entry for every object read.
+      static const std::vector default_sub_chunk = {make_pair(0, 1)};
+      messages[shard_read.pg_shard].subchunks[hoid] = default_sub_chunk;
       rop.obj_to_source[hoid].insert(shard_read.pg_shard);
       rop.source_to_obj[shard_read.pg_shard].insert(hoid);
     }
@@ -591,9 +683,8 @@ void ECCommon::ReadPipeline::do_read_op(ReadOp &rop) {
   std::optional<ECSubRead> local_read_op;
   std::vector<std::pair<int, Message*>> m;
   m.reserve(messages.size());
-  std::pair<int, int> subchunk_info =
-    std::make_pair(ec_impl->get_sub_chunk_count(),
-      sinfo.get_chunk_size() / ec_impl->get_sub_chunk_count());
+  // Matches default_sub_chunk above: every read is of whole chunks.
+  std::pair<int, int> subchunk_info(1, sinfo.get_chunk_size());
   for (auto &&[pg_shard, read]: messages) {
     rop.in_progress.insert(pg_shard);
     shard_to_read_map[pg_shard].insert(rop.tid);
@@ -618,6 +709,18 @@ void ECCommon::ReadPipeline::do_read_op(ReadOp &rop) {
       msg->trace.keyval("shard", pg_shard.shard.id);
     }
     msg->compute_cost(cct, subchunk_info);
+    if (is_cross_zone(get_parent(), sinfo, pg_shard)) {
+      uint64_t requested = 0;
+      for (const auto &[hoid, extents] : read.to_read) {
+        for (const auto &extent : extents) {
+          requested += extent.get<1>();
+        }
+      }
+      get_parent()->get_perf_logger().inc(l_osd_stretch_cross_zone_read_ops);
+      get_parent()->get_perf_logger().inc(l_osd_stretch_cross_zone_read_sent_bytes,
+                                      requested);
+      rop.cross_zone_read_dispatch_time[pg_shard] = ceph_clock_now();
+    }
     m.push_back(std::make_pair(pg_shard.osd, msg));
     dout(10) << __func__ << ": will send msg " << *msg
              << " to osd." << pg_shard.osd << dendl;
@@ -803,13 +906,6 @@ void ECCommon::ReadPipeline::objects_read_and_reconstruct(
       read_request);
     ceph_assert(r == 0);
 
-    const int subchunk_size =
-        sinfo.get_chunk_size() / ec_impl->get_sub_chunk_count();
-    dout(20) << __func__
-             << " to_read=" << to_read
-             << " subchunk_size=" << subchunk_size
-             << " chunk_size=" << sinfo.get_chunk_size() << dendl;
-
     for_read_op.insert(make_pair(hoid, read_request));
   }
 
@@ -836,13 +932,6 @@ void ECCommon::ReadPipeline::objects_read_and_reconstruct_for_rmw(
     const int r =
         get_min_avail_to_read_shards(hoid, false, false, read_request);
     ceph_assert(r == 0);
-
-    const int subchunk_size = sinfo.get_chunk_size() / ec_impl->
-        get_sub_chunk_count();
-    dout(20) << __func__
-             << " read_request=" << read_request
-             << " subchunk_size=" << subchunk_size
-             << " chunk_size=" << sinfo.get_chunk_size() << dendl;
 
     for_read_op.insert(make_pair(hoid, read_request));
   }
@@ -906,7 +995,6 @@ bool ec_align_t::operator==(const ec_align_t &other) const {
 
 bool ECCommon::shard_read_t::operator==(const shard_read_t &other) const {
   return extents == other.extents &&
-      subchunk == other.subchunk &&
       pg_shard == other.pg_shard &&
       omap_source == other.omap_source;
 }
@@ -953,10 +1041,14 @@ void ECCommon::RMWPipeline::cache_ready(Op &op) {
     op.hoid,
     op.delta_stats);
 
+  // Construct each shard's transaction with the peer feature set so that
+  // Transaction::write() can route page-aligned data into the aligned
+  // bufferlist and ECSubWrite ships it first in the data segment; a
+  // default-constructed transaction never takes the aligned format.
   shard_id_map<ObjectStore::Transaction> trans(sinfo.get_k_plus_m());
-  for (auto &&shard: get_parent()->
-       get_acting_recovery_backfill_shard_id_set()) {
-    trans[shard];
+  for (auto &&shard : sinfo.zones_or(get_parent()->
+           get_acting_recovery_backfill_shard_id_set())) {
+    trans.emplace(shard, get_parent()->min_peer_features());
   }
 
   op.trace.event("start ec write");
@@ -981,22 +1073,38 @@ void ECCommon::RMWPipeline::cache_ready(Op &op) {
   std::vector<std::pair<int, Message*>> messages;
   messages.reserve(get_parent()->get_acting_recovery_backfill_shards().size());
   set<pg_shard_t> backfill_shards = get_parent()->get_backfill_shards();
+  std::optional<hobject_t> migration_watermark =
+    op.consider_updating_migration_watermark(get_parent());
 
-  if (op.version.version != 0) {
-    if (oid_to_version.contains(op.hoid)) {
-      ceph_assert(oid_to_version.at(op.hoid) <= op.version);
-    }
-    oid_to_version[op.hoid] = op.version;
-  }
   for (auto &&pg_shard: get_parent()->get_acting_recovery_backfill_shards()) {
-    ObjectStore::Transaction &transaction = trans.at(pg_shard.shard);
-    shard_id_t shard = pg_shard.shard;
+    // Use shard % (k+m) to get the relative shard for zone duplication
+    shard_id_t abs_shard = pg_shard.shard;
+    shard_id_t rel_shard = sinfo.get_rel_shard(abs_shard);
+
+    // ECSubWrite's constructor always copies its Transaction argument (once),
+    // deep-copying the transaction's std::map index structures -- that one
+    // copy is unavoidable. For the common single-zone case (abs == rel) we
+    // use a reference here so that is the only copy made. For multi-zone
+    // pools abs != rel, so we first need our own copy to call remap_shard()
+    // on; below, we avoid paying for that copy a second time by swapping it
+    // into sop.t instead of also passing it through ECSubWrite's copying
+    // constructor.
+    std::optional<ObjectStore::Transaction> transaction_copy;
+    ObjectStore::Transaction *transaction_ptr;
+    if (abs_shard != rel_shard) {
+      transaction_copy.emplace(trans.at(rel_shard));
+      transaction_copy->remap_shard(abs_shard);
+      transaction_ptr = &*transaction_copy;
+    } else {
+      transaction_ptr = &trans.at(rel_shard);
+    }
+    ObjectStore::Transaction &transaction = *transaction_ptr;
     if (transaction.empty()) {
-      dout(20) << __func__ << " Transaction for osd." << pg_shard.osd << " shard " << shard << " is empty" << dendl;
+      dout(20) << __func__ << " Transaction for osd." << pg_shard.osd << " shard " << pg_shard.shard << " is empty" << dendl;
     } else {
       // NOTE: All code between dout and dendl is executed conditionally on
       //       debug level.
-      dout(20) << __func__ << " Transaction for osd." << pg_shard.osd << " shard " << shard << " contents ";
+      dout(20) << __func__ << " Transaction for osd." << pg_shard.osd << " shard " << pg_shard.shard << " contents ";
       Formatter *f = Formatter::create("json");
       f->open_object_section("t");
       transaction.dump(f);
@@ -1012,14 +1120,14 @@ void ECCommon::RMWPipeline::cache_ready(Op &op) {
      * As such we must never skip a transaction completely.  Note that if
      * should_send is false, then an empty transaction is sent.
      */
-    if (!next_write_all_shards && should_send && op.skip_transaction(pending_roll_forward, shard, transaction)) {
+    if (!next_write_all_shards && should_send && op.skip_transaction(pending_roll_forward, pg_shard.shard, transaction)) {
       // Must be an empty transaction
       ceph_assert(transaction.empty());
-      dout(20) << __func__ << " Skipping transaction for shard " << shard << dendl;
+      dout(20) << __func__ << " Skipping transaction for shard " << pg_shard.shard << dendl;
       continue;
     }
     if (!should_send || transaction.empty()) {
-      dout(20) << __func__ << " Sending empty transaction for shard " << shard << dendl;
+      dout(20) << __func__ << " Sending empty transaction for shard " << pg_shard.shard << dendl;
     }
     op.pending_commits++;
     const pg_stat_t &stats =
@@ -1027,13 +1135,20 @@ void ECCommon::RMWPipeline::cache_ready(Op &op) {
           ? get_info().stats
           : get_parent()->get_shard_info().find(pg_shard)->second.stats;
 
+    // transaction_copy, when present, is a private, single-use local (it is
+    // never read again after this point in this iteration) and trans.at()
+    // for the abs_shard == rel_shard case is a live reference that may still
+    // be read by other zones' iterations later in this same loop, so only
+    // the former is safe to move from. Feed ECSubWrite's constructor the
+    // cheap "empty" transaction in that case and swap the real content in
+    // immediately after, instead of paying for a second copy of it.
     ECSubWrite sop(
       get_parent()->whoami_shard(),
       op.tid,
       op.reqid,
       op.hoid,
       stats,
-      should_send ? transaction : empty,
+      (should_send && !transaction_copy) ? transaction : empty,
       op.version,
       op.trim_to,
       op.pg_committed_to,
@@ -1041,7 +1156,15 @@ void ECCommon::RMWPipeline::cache_ready(Op &op) {
       op.updated_hit_set_history,
       op.temp_added,
       op.temp_cleared,
+      migration_watermark,
       !should_send);
+    if (should_send && transaction_copy) {
+      // Swap (not copy) the real content into sop.t now: transaction_copy
+      // is never used again after this point.
+      sop.t.swap(*transaction_copy);
+    }
+    // MOSDECSubOpWrite claims sop below
+    const uint64_t sub_write_bytes = sop.t.get_num_bytes();
 
     ZTracer::Trace trace;
     if (op.trace) {
@@ -1067,6 +1190,12 @@ void ECCommon::RMWPipeline::cache_ready(Op &op) {
       r->map_epoch = get_osdmap_epoch();
       r->min_epoch = get_parent()->get_interval_start_epoch();
       r->trace = trace;
+      if (should_send && is_cross_zone(get_parent(), sinfo, pg_shard)) {
+        get_parent()->get_perf_logger().inc(l_osd_stretch_cross_zone_write_ops);
+        get_parent()->get_perf_logger().inc(l_osd_stretch_cross_zone_write_bytes,
+                                        sub_write_bytes);
+        op.cross_zone_write_dispatch_time[pg_shard] = ceph_clock_now();
+      }
       messages.push_back(std::make_pair(pg_shard.osd, r));
     }
   }
@@ -1122,6 +1251,10 @@ struct ECDummyOp final : ECCommon::RMWPipeline::Op {
       ceph::os::Transaction &transaction
     ) override {
     return !pending_roll_forward.erase(shard);
+  }
+
+  std::optional<hobject_t> consider_updating_migration_watermark(ECListener *parent) override {
+    return {};
   }
 };
 
@@ -1189,7 +1322,6 @@ void ECCommon::RMWPipeline::on_change() {
   committed_to = eversion_t();
   extent_cache.on_change();
   tid_to_op_map.clear();
-  oid_to_version.clear();
   waiting_commit.clear();
   next_write_all_shards = false;
   first_write_in_interval = true;
@@ -1374,6 +1506,15 @@ void ECCommon::RecoveryBackend::handle_recovery_push_reply(
   RecoveryOp &rop = recovery_ops[op.soid];
   ceph_assert(rop.waiting_on_pushes.contains(from));
   rop.waiting_on_pushes.erase(from);
+
+  if (rop.cross_zone_recovery_push_dispatch_time.contains(from)) {
+    utime_t lat = ceph_clock_now() - rop.cross_zone_recovery_push_dispatch_time.at(from);
+    get_parent()->get_perf_logger().tinc(l_osd_stretch_cross_zone_recovery_push_lat,
+                                     lat);
+    get_parent()->get_perf_logger().hinc(l_osd_stretch_cross_zone_recovery_push_lat_hist,
+                                     lat.to_nsec(), 0);
+  }
+
   continue_recovery_op(rop, m);
 }
 
@@ -1508,6 +1649,11 @@ struct RecoveryReadCompleter : ECCommon::ReadCompleter {
       const hobject_t &hoid,
       ECCommon::read_result_t &&res,
       ECCommon::read_request_t &req) override {
+    // The op may have been cancelled (e.g. by pool-migration cleanup) while its
+    // recovery read was in flight; both paths below assume the op still exists.
+    if (!backend.recovery_ops.contains(hoid)) {
+      return;
+    }
     if (!(res.r == 0 && res.errors.empty())) {
       backend._failed_push(hoid, res);
       return;
@@ -1622,8 +1768,10 @@ void ECCommon::RecoveryBackend::continue_recovery_op(
       op.recovery_progress.data_recovered_to += read_size;
       available -= read_size;
 
+      shard_id_set missing_for_read = sinfo.zones_or(op.missing_on_shards);
+
       // We only need to recover shards that are missing.
-      for (auto shard : shard_id_set::difference(sinfo.get_all_shards(), op.missing_on_shards)) {
+      for (auto shard : shard_id_set::difference(sinfo.get_all_shards(), missing_for_read)) {
         want.erase(shard);
       }
 
@@ -1719,11 +1867,18 @@ void ECCommon::RecoveryBackend::continue_recovery_op(
         m->pushes[pg_shard].push_back(PushOp());
         PushOp &pop = m->pushes[pg_shard].back();
         pop.soid = op.hoid;
-        pop.version = op.recovery_info.oi.get_version_for_shard(pg_shard.shard);
+        // For multi-zone EC, convert absolute shard to relative shard (shard % (k+m))
+        shard_id_t rel_shard = sinfo.get_rel_shard(pg_shard.shard);
+        pop.version = op.recovery_info.oi.get_version_for_shard(rel_shard);
 
-        op.returned_data->get_sparse_buffer(pg_shard.shard, pop.data, pop.data_included);
+        op.returned_data->get_sparse_buffer(rel_shard, pop.data, pop.data_included);
         ceph_assert(pop.data.length() == pop.data_included.size());
-
+        if (is_cross_zone(get_parent(), sinfo, pg_shard)) {
+          get_parent()->get_perf_logger().inc(l_osd_stretch_cross_zone_recovery_push_ops);
+          get_parent()->get_perf_logger().inc(l_osd_stretch_cross_zone_recovery_push_bytes,
+                                          pop.data.length());
+          op.cross_zone_recovery_push_dispatch_time[pg_shard] = ceph_clock_now();
+        }
         dout(10) << __func__ << ": pop shard=" << pg_shard
                  << ", oid=" << pop.soid
                  << ", before_progress=" << op.recovery_progress
@@ -1741,8 +1896,9 @@ void ECCommon::RecoveryBackend::continue_recovery_op(
               // We are recovering a partial write - make sure we push the correct
               // version in the OI or a scrub error will occur.
               object_info_t oi(op.recovery_info.oi);
-              oi.shard_versions.clear();
               oi.version = pop.version;
+              std::erase_if(oi.shard_versions,
+                [&oi](const auto& kv) { return kv.second >= oi.version; });
               dout(10) << __func__ << ": partial write OI attr: oi=" << oi << dendl;
               bufferlist bl;
               oi.encode(bl, get_osdmap()->get_features(

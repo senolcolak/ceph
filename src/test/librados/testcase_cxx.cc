@@ -385,10 +385,10 @@ void RadosTestParamPP::cleanup_namespace(librados::IoCtx ioctx, std::string ns)
 
 std::string RadosTestECPP::pool_name_default;
 std::string RadosTestECPP::pool_name_fast;
+std::string RadosTestECPP::pool_name_stretch;
 
 void RadosTestECPP::SetUpTestCase()
 {
-  SKIP_IF_CRIMSON();
   auto pool_prefix = fmt::format("{}_", ::testing::UnitTest::GetInstance()->current_test_case()->name());
   pool_name_default = get_temp_pool_name(pool_prefix);
   pool_name_fast = get_temp_pool_name(pool_prefix);
@@ -396,20 +396,28 @@ void RadosTestECPP::SetUpTestCase()
   ASSERT_EQ("", connect_cluster_pp(s_cluster, config));
   ASSERT_EQ("", create_ec_pool_pp(pool_name_default, s_cluster, false));
   ASSERT_EQ("", create_ec_pool_pp(pool_name_fast, s_cluster, true));
+  if (has_two_zone_topology()) {
+    pool_name_stretch = get_temp_pool_name(pool_prefix);
+    ASSERT_EQ("", create_ec_pool_pp(pool_name_stretch, s_cluster,
+                                     /*optimised_ec=*/true, /*enable_omap=*/false,
+                                     /*k_per_zone=*/2, /*m_per_zone=*/1));
+  }
   s_cluster.wait_for_latest_osdmap();
 }
 
 void RadosTestECPP::TearDownTestCase()
 {
-  SKIP_IF_CRIMSON();
   ASSERT_EQ(0, destroy_pool_pp(pool_name_default, s_cluster));
   ASSERT_EQ(0, destroy_pool_pp(pool_name_fast, s_cluster));
+  if (!pool_name_stretch.empty()) {
+    ASSERT_EQ(0, destroy_pool_pp(pool_name_stretch, s_cluster));
+    pool_name_stretch.clear();
+  }
   s_cluster.shutdown();
 }
 
 void RadosTestECPP::SetUp()
 {
-  SKIP_IF_CRIMSON();
   const auto& params = GetParam();
   fast_ec = std::get<0>(params);
   split_ops = std::get<1>(params);
@@ -419,6 +427,10 @@ void RadosTestECPP::SetUp()
     ASSERT_EQ(0, cluster.conf_set("osd_min_split_replica_read_size", "262144"));
   }
 
+  if (split_ops && is_crimson_cluster()) {
+    // The monitor does not set FLAG_CLIENT_SPLIT_READS on crimson pools.
+    GTEST_SKIP() << "crimson pools do not support split ops";
+  }
   if (fast_ec) {
     pool_name = pool_name_fast;
   } else if (!split_ops) {
@@ -434,11 +446,13 @@ void RadosTestECPP::SetUp()
   ASSERT_TRUE(req);
   ASSERT_EQ(0, ioctx.pool_required_alignment2(&alignment));
   ASSERT_NE(0U, alignment);
+  ec_k = 2;
+  ec_m = 1;
+  ec_num_zones = 1;
 }
 
 void RadosTestECPP::TearDown()
 {
-  SKIP_IF_CRIMSON();
   if (cleanup) {
     cleanup_default_namespace(ioctx);
     cleanup_namespace(ioctx, nspace);
@@ -454,6 +468,11 @@ void RadosTestECPP::TearDown()
 
 void RadosTestECPP::set_allow_ec_overwrites()
 {
+  if (is_crimson_cluster()) {
+    // crimson EC pools always allow overwrites. The monitor also refuses
+    // the flag if the OSDs do not use BlueStore (e.g. SeaStore).
+    return;
+  }
   ec_overwrites_set = true;
   ASSERT_EQ("", set_allow_ec_overwrites_pp(pool_name, cluster, true));
 
@@ -474,14 +493,37 @@ void RadosTestECPP::set_allow_ec_overwrites()
   }
 }
 
-void RadosTestECPP::wait_for_stable_acting_set(const std::string &objname) {
-  ceph::consistency::RadosCommands ec_commands(s_cluster);
+// Query the stripe_unit for an EC pool via "ceph osd dump".
+// Don't use erasure-code profile as that doesn't always contain the stripe_unit.
+uint64_t RadosTestECPP::get_ec_stripe_unit()
+{
+  bufferlist outbl;
+  EXPECT_EQ(0, cluster.mon_command(
+    "{\"prefix\": \"osd dump\", \"format\": \"json\"}", {}, &outbl, nullptr));
 
-  // Get EC profile to determine expected number of shards
-  ceph::ErasureCodeProfile profile = ec_commands.get_ec_profile_for_pool(pool_name);
-  int k = std::stoi(profile["k"]);
-  int m = std::stoi(profile["m"]);
-  int num_shards = k + m;
+  JSONParser p;
+  ceph_assert(p.parse(outbl.c_str(), outbl.length()));
+  JSONObj *pools_obj = p.find_obj("pools");
+  ceph_assert(pools_obj);
+  for (JSONObjIter it = pools_obj->find_first(); !it.end(); ++it) {
+    JSONObj *pool = *it;
+    std::string name;
+    JSONDecoder::decode_json("pool_name", name, pool, true);
+    if (name == pool_name) {
+      uint64_t stripe_width, k;
+      JSONDecoder::decode_json("stripe_width", stripe_width, pool, true);
+      JSONDecoder::decode_json("ec_data_shard_count", k, pool, true);
+      return stripe_width / k;
+    }
+  }
+  ceph_abort_msg("pool not found in osd dump");
+}
+
+void RadosTestECPP::wait_for_stable_acting_set(const std::string &objname) {
+  ASSERT_GT(ec_k, 0);
+  ASSERT_GT(ec_m, 0);
+  ASSERT_GT(ec_num_zones, 0);
+  int num_shards = (ec_k + ec_m) * ec_num_zones;
 
   const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(120);
   while (std::chrono::steady_clock::now() < end) {
@@ -505,7 +547,7 @@ void RadosTestECPP::wait_for_stable_acting_set(const std::string &objname) {
     reply.decode_json(&p);
 
     // Check if acting set is stable:
-    // 1. Acting set size matches expected
+    // 1. Acting set size matches expected (k + m) * num_zones
     // 2. All OSDs in acting set are valid (not CRUSH_ITEM_NONE)
     // 3. Acting set equals up set
     // 4. Primary OSD is shard 0
@@ -641,6 +683,139 @@ void RadosTestECPP::clear_ec_write_error_all_osds(const std::string &objname, in
   }
 }
 
+void RadosTestECPP::inject_ec_read_error(const std::string &objname)
+{
+  ceph::consistency::RadosCommands ec_commands(s_cluster);
+  ceph::ErasureCodeProfile profile = ec_commands.get_ec_profile_for_pool(pool_name);
+  int k = std::stoi(profile["k"]);
+  int m = std::stoi(profile["m"]);
+  int num_shards = k + m;
+
+  for (int i = 0; i < num_shards; i++) {
+    shard_id_t shard(i);
+    inject_ec_read_error_on_shard(objname, shard);
+  }
+}
+
+void RadosTestECPP::clear_ec_read_error(const std::string &objname)
+{
+  ceph::consistency::RadosCommands ec_commands(s_cluster);
+  ceph::ErasureCodeProfile profile = ec_commands.get_ec_profile_for_pool(pool_name);
+  int k = std::stoi(profile["k"]);
+  int m = std::stoi(profile["m"]);
+  int num_shards = k + m;
+
+  for (int i = 0; i < num_shards; i++) {
+    shard_id_t shard(i);
+    clear_ec_read_error_on_shard(objname, shard);
+  }
+}
+
+void RadosTestECPP::inject_ec_read_error_on_shard(const std::string &objname,
+                                                   shard_id_t shard)
+{
+  ceph::consistency::RadosCommands ec_commands(s_cluster);
+  int osd = ec_commands.get_shard_osd(pool_name, objname, shard, nspace);
+
+  ceph::messaging::osd::InjectECErrorRequest<io_exerciser::InjectOpType::ReadEIO>
+    req(pool_name, objname, shard.id,
+        static_cast<uint64_t>(io_exerciser::InjectOpType::ReadEIO),
+        0, std::numeric_limits<int64_t>::max());
+
+  JSONFormatter f;
+  encode_json("ReadEIOInject", req, &f);
+  std::ostringstream oss;
+  f.flush(oss);
+
+  std::cout << " Inject ReadEIO on osd." << osd
+            << " shard " << shard.id << std::endl;
+  int rc = s_cluster.osd_command(osd, oss.str(), {}, {}, nullptr);
+  ASSERT_EQ(0, rc);
+}
+
+void RadosTestECPP::clear_ec_read_error_on_shard(const std::string &objname,
+                                                  shard_id_t shard)
+{
+  ceph::consistency::RadosCommands ec_commands(s_cluster);
+  int osd = ec_commands.get_shard_osd(pool_name, objname, shard, nspace);
+
+  ceph::messaging::osd::InjectECClearErrorRequest<io_exerciser::InjectOpType::ReadEIO>
+    req{pool_name, objname, shard.id,
+        static_cast<uint64_t>(io_exerciser::InjectOpType::ReadEIO)};
+
+  JSONFormatter f;
+  encode_json("ReadEIOClear", req, &f);
+  std::ostringstream oss;
+  f.flush(oss);
+
+  std::cout << " Clear ReadEIO on osd." << osd
+            << " shard " << shard.id << std::endl;
+  int rc = s_cluster.osd_command(osd, oss.str(), {}, {}, nullptr);
+  ASSERT_EQ(0, rc);
+}
+
+ZoneTopology get_zone_topology(librados::Rados &cluster)
+{
+  ZoneTopology topo;
+  bufferlist out;
+  if (cluster.mon_command(
+        "{\"prefix\": \"config get\", \"who\": \"mon\", "
+        "\"key\": \"osd_pool_default_zone_failure_domain\"}",
+        {}, &out, nullptr) != 0) {
+    return topo;
+  }
+  topo.type = out.to_str();
+  topo.type.erase(topo.type.find_last_not_of(" \n") + 1);
+
+  out.clear();
+  JSONParser p;
+  if (cluster.mon_command("{\"prefix\": \"osd crush dump\", \"format\": \"json\"}",
+                          {}, &out, nullptr) != 0 ||
+      !p.parse(out.c_str(), out.length()) || !p.find_obj("buckets")) {
+    return topo;
+  }
+  std::map<int, int> parent;
+  std::map<int, std::string> zone_buckets;
+  for (auto b = p.find_obj("buckets")->find_first(); !b.end(); ++b) {
+    int id;
+    std::string name, type_name;
+    JSONDecoder::decode_json("id", id, *b);
+    JSONDecoder::decode_json("name", name, *b);
+    JSONDecoder::decode_json("type_name", type_name, *b);
+    if (name.find('~') != std::string::npos) {
+      continue;   // the shadow tree of a device class
+    }
+    if (type_name == topo.type) {
+      topo.zones.push_back(name);
+      zone_buckets[id] = name;
+    }
+    for (auto i = (*b)->find("items"); !i.end(); ++i) {
+      for (auto item = (*i)->find_first(); !item.end(); ++item) {
+        int item_id;
+        JSONDecoder::decode_json("id", item_id, *item);
+        parent[item_id] = id;
+      }
+    }
+  }
+  for (const auto &[item, bucket] : parent) {
+    if (item < 0) {
+      continue;
+    }
+    for (auto b = parent.find(item); b != parent.end(); b = parent.find(b->second)) {
+      if (zone_buckets.contains(b->second)) {
+        topo.osd_zone[item] = zone_buckets[b->second];
+        break;
+      }
+    }
+  }
+  return topo;
+}
+
+bool RadosTestECPP::has_two_zone_topology()
+{
+  return get_zone_topology(s_cluster).zones.size() == 2;
+}
+
 uint64_t RadosTestPPBase::get_perf_counter_by_path(std::string_view path) {
   CephContext* cct = (CephContext*)cluster.cct();
   PerfCountersCollection *coll = cct->get_perfcounters_collection();
@@ -674,4 +849,18 @@ uint64_t RadosTestPPBase::get_perf_counter_by_path(std::string_view path) {
   }
 
   return value;
+}
+
+// After a write is committed, it isn't necessarily true that the log is
+// committed. We do a read of the written area, which allows us to be
+// sure that the shards have all received the message that the log can be
+// committed, allowing us to test split ops with certainty that it won't be
+// bounced due to unstability.
+void RadosTestPPBase::ensure_log_committed(const char* oid, uint64_t offset, uint64_t length) {
+  ObjectReadOperation read;
+  read.read(offset, length, NULL, NULL);
+
+  bufferlist bl;
+  int rc = ioctx.operate(oid, &read, &bl);
+  ASSERT_EQ(0, rc);
 }

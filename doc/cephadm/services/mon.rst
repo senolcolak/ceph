@@ -32,6 +32,298 @@ By default, cephadm will deploy 5 daemons on arbitrary hosts. See
 :ref:`orchestrator-cli-placement-spec` for details of specifying
 the placement of daemons.
 
+
+.. _mon-service-spec:
+
+Service Specification
+---------------------
+
+The Monitor service can be deployed or updated via a YAML specification
+file with ``ceph orch apply -i``. The following example shows the parameters
+of the Monitor service specification. It uses ``hosts`` for placement. The
+other ``placement`` fields cannot all be combined with ``hosts``; see
+`Placement Parameters`_.
+
+.. code-block:: yaml
+
+    service_type: mon
+    placement:
+      hosts:
+        - host1
+        - host2
+        - host3
+    config:
+      mon_warn_on_pool_no_redundancy: "false"
+    unmanaged: false
+    networks:
+    - 10.1.2.0/24
+    extra_container_args:
+      - "--cpus=2"
+    extra_entrypoint_args:
+      - "--debug_ms 2"
+    custom_configs:
+      - mount_path: /etc/custom/mon.conf
+        content: |
+          [custom]
+          setting = value
+    spec:
+      crush_locations:
+        host1:
+          - datacenter=a
+        host2:
+          - datacenter=b
+          - rack=2
+        host3:
+          - datacenter=a
+
+.. note::
+
+   Cephadm rejects a placement that combines ``hosts`` with ``label``,
+   ``hosts`` with ``host_pattern``, or ``count`` with ``count_per_host``.
+   ``label`` and ``host_pattern`` can be used together; a host must then
+   match both.
+
+.. note::
+
+   The ``mon`` service type does **not** use a ``service_id``.
+
+Top-level Parameters
+~~~~~~~~~~~~~~~~~~~~
+
+The following parameters are available at the top level of the Monitor service
+specification:
+
+``service_type``
+    **Required.** Must be ``mon``.
+
+``placement``
+    Specifies where and how many Monitor daemons to deploy. See
+    `Placement Parameters`_ below for available sub-fields. If omitted,
+    cephadm uses its default placement strategy (up to 5 Monitors).
+
+``config``
+    A mapping of Ceph configuration option names to values. These are
+    applied via ``ceph config set mon <key> <value>`` when the spec is
+    applied. Example:
+
+    .. code-block:: yaml
+
+        config:
+          mon_warn_on_pool_no_redundancy: "false"
+
+``unmanaged``
+    Boolean (default: ``false``). When ``true``, cephadm will not
+    automatically deploy, remove, or reconfig Monitor daemons. Daemons
+    must be manually added with ``ceph orch daemon add mon``.
+
+``preview_only``
+    Boolean (default: ``false``). Set by
+    ``ceph orch apply -i <file> --dry-run``. Do not set it in a specification
+    file: when it is ``true``, cephadm does not save or apply the
+    specification, and ``ceph orch apply`` still prints
+    ``Scheduled mon update...``. To see what a specification would change,
+    run ``ceph orch apply -i <file> --dry-run``.
+
+``networks``
+    A list of IP networks in CIDR notation (e.g., ``10.1.2.0/24``). If
+    specified, Monitors will be deployed only on hosts with IP addresses in
+    one of the listed networks. Write each network exactly as the subnet is
+    configured on the hosts. This field does not set the address that a
+    Monitor binds to. That address comes from the ``hostname:network`` form
+    of a ``hosts`` entry or from the ``public_network`` option.
+
+    .. code-block:: yaml
+
+        networks:
+        - 10.1.2.0/24
+        - 192.168.1.0/24
+
+``extra_container_args``
+    A list of additional arguments passed to the container runtime
+    (podman/docker) when starting the Monitor container. Each entry can
+    be a plain string or an object with ``argument`` and ``split`` fields.
+
+    .. code-block:: yaml
+
+        extra_container_args:
+          - "--cpus=2"
+          - argument: "--memory=4g"
+            split: false
+
+``extra_entrypoint_args``
+    A list of additional arguments appended to the Monitor daemon's
+    entrypoint command. Each entry can be a plain string or an object with
+    ``argument`` and ``split`` fields.
+
+    .. code-block:: yaml
+
+        extra_entrypoint_args:
+          - "--debug_ms 2"
+
+``custom_configs``
+    A list of custom configuration files to mount inside the Monitor
+    container. Each entry has ``mount_path`` (the path inside the
+    container) and ``content`` (the file contents).
+
+    .. code-block:: yaml
+
+        custom_configs:
+          - mount_path: /etc/custom/mon.conf
+            content: |
+              [custom]
+              setting = value
+
+Placement Parameters
+~~~~~~~~~~~~~~~~~~~~
+
+The ``placement`` section specifies the number of Monitors to deploy and
+the hosts on which they may be placed. The following sub-fields are
+available:
+
+``hosts``
+    A list of hostnames where Monitors should be deployed. Each entry can
+    be a simple hostname or an extended format with network and name:
+
+    - ``hostname``: deploy on this host
+    - ``hostname:network``: deploy on this host, binding to the specified
+      IP or network
+    - ``hostname=name``: deploy on this host and use ``name`` as the daemon
+      ID, so that the daemon is ``mon.<name>``
+
+    .. code-block:: yaml
+
+        placement:
+          hosts:
+            - host1
+            - host2:10.1.2.0/24
+            - host3=custom-name
+
+``count``
+    Integer (>= 1). The total number of Monitor daemons to deploy.
+    Cephadm will choose hosts automatically if ``hosts`` is not specified.
+    Mutually exclusive with ``count_per_host``.
+
+``count_per_host``
+    Must be ``1`` for the ``mon`` service: cephadm rejects a larger value with
+    ``Cannot place more than one mon per host``. Requires ``label``, ``hosts``,
+    or ``host_pattern`` to be set. Cannot be combined with ``count``, or with
+    ``hosts`` entries that carry a network or a name.
+
+``label``
+    A host label string. Monitor daemons will be deployed on all hosts
+    that have this label assigned. Mutually exclusive with ``hosts``.
+
+    .. code-block:: yaml
+
+        placement:
+          label: mon
+
+``host_pattern``
+    An `fnmatch <https://docs.python.org/3/library/fnmatch.html>`_-style
+    pattern or regex to select hosts by name. Mutually exclusive with
+    ``hosts``. Can be a string (fnmatch) or an object with ``pattern``
+    and ``pattern_type`` fields:
+
+    .. code-block:: yaml
+
+        # fnmatch pattern (default)
+        placement:
+          host_pattern: "mon*"
+
+        # regex pattern
+        placement:
+          host_pattern:
+            pattern: "mon[0-9]+"
+            pattern_type: regex
+
+``mon``-Specific Parameters (``spec`` section)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The following parameters are specific to the ``mon`` service and are placed
+under the ``spec:`` section:
+
+``crush_locations``
+    A mapping of hostnames to lists of CRUSH location strings. Each
+    CRUSH location must be in the format ``<bucket_type>=<location>``
+    (e.g., ``datacenter=dc1``, ``rack=rack2``).
+
+    When cephadm deploys a monitor on a host listed here, it sets the
+    CRUSH location via ``--set-crush-location``. If multiple CRUSH
+    locations are specified for a host, the first is used at deploy time
+    and additional locations are applied via ``ceph mon set_location``.
+
+    .. code-block:: yaml
+
+        spec:
+          crush_locations:
+            host1:
+              - datacenter=a
+            host2:
+              - datacenter=b
+              - rack=2
+            host3:
+              - datacenter=a
+
+    .. note::
+
+       Setting the CRUSH location in the spec is the recommended way of
+       replacing tiebreaker Monitor daemons, as they require having a
+       location set when they are added. Tiebreaker Monitors are only
+       relevant for stretch mode clusters; see :ref:`stretch_mode`.
+
+    .. note::
+
+       Monitor daemons will only get the ``--set-crush-location`` flag
+       set when cephadm actually deploys them. If a spec is applied that
+       includes a CRUSH location for a Monitor that is already deployed,
+       the flag may not be set until a ``redeploy`` command is issued.
+
+Complete Minimal Examples
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Deploy 5 Monitors on labeled hosts:
+
+.. code-block:: yaml
+
+    service_type: mon
+    placement:
+      count: 5
+      label: mon
+
+Deploy Monitors on specific hosts with network binding:
+
+.. code-block:: yaml
+
+    service_type: mon
+    placement:
+      hosts:
+        - host1:10.1.2.0/24
+        - host2:10.1.2.0/24
+        - host3:10.1.2.0/24
+    networks:
+    - 10.1.2.0/24
+
+Deploy Monitors with CRUSH locations for stretch mode:
+
+.. code-block:: yaml
+
+    service_type: mon
+    placement:
+      count: 5
+    spec:
+      crush_locations:
+        host1:
+          - datacenter=a
+        host2:
+          - datacenter=a
+        host3:
+          - datacenter=b
+        host4:
+          - datacenter=b
+        host5:
+          - datacenter=c
+
+
 Designating a Particular Subnet for Monitors
 --------------------------------------------
 
@@ -62,7 +354,7 @@ You can also specify two public networks by using a list of networks:
 
   .. prompt:: bash #
 
-     ceph config set mon public_network 10.1.2.0/24,192.168.0.1/24
+     ceph config set mon public_network 10.1.2.0/24,192.168.0.0/24
 
 
 Deploying Monitors on a Particular Network 
@@ -141,7 +433,7 @@ network ``10.1.2.0/24``, run the following commands:
 
   .. prompt:: bash #
 
-    ceph orch daemon rm *mon.<oldhost1>*
+    ceph orch daemon rm mon.<oldhost1> --force
 
   Update the ``public_network``:
 
@@ -184,13 +476,16 @@ host. If multiple CRUSH locations are set for one host, cephadm
 will attempt to set the additional locations using the
 "ceph mon set_location" command.
 
+See the ``crush_locations`` parameter in :ref:`mon-service-spec` for the
+full specification reference.
+
 .. note::
 
    Setting the CRUSH location in the spec is the recommended way of
    replacing tiebreaker mon daemons, as they require having a location
    set when they are added.
 
- .. note::
+.. note::
 
    Tiebreaker mon daemons are a part of stretch mode clusters. For more
    info on stretch mode clusters see :ref:`stretch_mode`

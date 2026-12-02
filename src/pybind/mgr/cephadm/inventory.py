@@ -1,5 +1,6 @@
 import datetime
 import enum
+import hashlib
 from copy import copy
 import ipaddress
 import itertools
@@ -7,6 +8,7 @@ import json
 import logging
 import math
 import socket
+import time
 from typing import TYPE_CHECKING, Dict, List, Iterator, Optional, Any, Tuple, Set, Mapping, cast, \
     NamedTuple, Type, ValuesView, Union
 
@@ -23,9 +25,10 @@ from ceph.deployment.service_spec import (
     NvmeofServiceSpec,
 )
 from ceph.utils import str_to_datetime, datetime_to_str, datetime_now
-from orchestrator import OrchestratorError, HostSpec, OrchestratorEvent, service_to_daemon_types
+from orchestrator import OrchestratorError, HardwareNoReport, HostSpec, OrchestratorEvent, service_to_daemon_types, \
+    NODE_PROXY_REPORT_KEYS
 from cephadm.services.cephadmservice import CephadmDaemonDeploySpec
-from mgr_util import parse_combined_pem_file
+from ceph.deployment.tls_utils import SSLConfigException, parse_tls_pem_bundle
 
 from .utils import get_node_proxy_status_value, resolve_ip, SpecialHostLabels
 from .migrations import queue_migrate_nfs_spec, queue_migrate_rgw_spec
@@ -40,6 +43,35 @@ HOST_CACHE_PREFIX = "host."
 SPEC_STORE_PREFIX = "spec."
 AGENT_CACHE_PREFIX = 'agent.'
 NODE_PROXY_CACHE_PREFIX = 'node_proxy'
+
+
+def _timed_set_store(mgr: 'CephadmOrchestrator', key: str, value: Optional[str], category: str) -> None:
+    """Persist a cache entry and attribute its latency to Phase-0 agent stats.
+
+    Only the host/device/agent cache persistence call sites use this helper. This
+    intentionally avoids wrapping mgr.set_store() globally, so unrelated cephadm
+    store traffic cannot skew the agent metadata measurements.
+    """
+    stats = getattr(mgr, 'agent_metadata_stats', None)
+    if not stats:
+        mgr.set_store(key, value)
+        return
+
+    start = time.monotonic()
+    error = False
+    try:
+        mgr.set_store(key, value)
+    except Exception:
+        error = True
+        raise
+    finally:
+        stats.record_store(category, time.monotonic() - start, error=error)
+
+
+def _record_store_skipped(mgr: 'CephadmOrchestrator', category: str) -> None:
+    stats = getattr(mgr, 'agent_metadata_stats', None)
+    if stats:
+        stats.record_store_skipped(category)
 
 
 class HostCacheStatus(enum.Enum):
@@ -489,7 +521,21 @@ class SpecStore():
                 else:
                     cert_str = rgw_cert
                 assert isinstance(cert_str, str)
-                cert, key = parse_combined_pem_file(cert_str)
+                # parse_tls_pem_bundle is the canonical parser for any TLS PEM
+                # bundle (plain cert, cert+key, or fullchain with intermediates)
+                # — it preserves the full chain and validates key/cert match.
+                # Explicitly typed Optional[str]: this name is reused further
+                # down in this function (nvmeof branch) with Optional values,
+                # and Python/mypy give a single type to a name across the
+                # whole function body, not per if/elif block.
+                cert: Optional[str]
+                key: Optional[str]
+                try:
+                    cert, key = parse_tls_pem_bundle(cert_str)
+                except SSLConfigException as exc:
+                    cert, key = '', ''
+                    # Never log cert_str — it may contain private key material.
+                    logger.error(f'Cannot parse RGW certificate PEM: {exc}')
                 if cert and key:
                     self.mgr.cert_mgr.save_cert(
                         'rgw_ssl_cert',
@@ -502,7 +548,8 @@ class SpecStore():
                         service_name=rgw_spec.service_name(),
                         user_made=True)
                 else:
-                    logger.error(f'Cannot parse the rgw certificate {cert_str}.')
+                    # Never log cert_str — it may contain private key material.
+                    logger.error('Cannot parse the rgw certificate: missing certificate or key.')
         elif spec.service_type == 'iscsi':
             iscsi_spec = cast(IscsiServiceSpec, spec)
             if iscsi_spec.ssl_cert:
@@ -568,6 +615,25 @@ class SpecStore():
 
         self.spec_deleted[service_name] = (datetime_now(), force_delete_data)
         self.save(self._specs[service_name], update_create=False)
+        return True
+
+    def undelete(self, service_name: str) -> bool:
+        """
+        Cancel the pending removal of a service.
+
+        After `rm()`, a spec stays in the store, marked deleted, until all its
+        daemons are gone and `_purge_deleted_services()` drops it. While it is
+        marked, `save()` keeps the mark: the spec is not reconciled and its
+        daemons are removed as orphans. Callers that apply the service again
+        must call this first.
+
+        Returns True if a pending removal was cancelled.
+        """
+        if service_name not in self.spec_deleted:
+            return False
+        del self.spec_deleted[service_name]
+        if service_name in self._specs:
+            self._save(service_name)
         return True
 
     def finally_rm(self, service_name):
@@ -877,7 +943,12 @@ class HostCache():
         self.last_network_update = {}   # type: Dict[str, datetime.datetime]
         self.last_device_update = {}   # type: Dict[str, datetime.datetime]
         self.last_device_change = {}   # type: Dict[str, datetime.datetime]
+        # host -> digest of the device list last written to the store
+        self._persisted_devices_digest = {}  # type: Dict[str, str]
         self.last_tuned_profile_update = {}  # type: Dict[str, datetime.datetime]
+        # names of the tuned profiles last reconciled on each host; used to
+        # skip listing /etc/sysctl.d for stray profiles when nothing changed
+        self.tuned_profile_names: Dict[str, List[str]] = {}
         self.daemon_refresh_queue = []  # type: List[str]
         self.device_refresh_queue = []  # type: List[str]
         self.network_refresh_queue = []  # type: List[str]
@@ -891,6 +962,7 @@ class HostCache():
         self.registry_login_queue: Set[str] = set()
 
         self.scheduled_daemon_actions: Dict[str, Dict[str, str]] = {}
+        self.scheduled_daemon_action_forces: Dict[str, Dict[str, bool]] = {}
 
         self.metadata_up_to_date = {}  # type: Dict[str, bool]
 
@@ -973,8 +1045,13 @@ class HostCache():
                 if 'last_tuned_profile_update' in j:
                     self.last_tuned_profile_update[host] = str_to_datetime(
                         j['last_tuned_profile_update'])
+                if 'tuned_profile_names' in j:
+                    self.tuned_profile_names[host] = j['tuned_profile_names']
                 self.registry_login_queue.add(host)
                 self.scheduled_daemon_actions[host] = j.get('scheduled_daemon_actions', {})
+                self.scheduled_daemon_action_forces[host] = j.get(
+                    'scheduled_daemon_action_forces', {}
+                )
                 self.metadata_up_to_date[host] = j.get('metadata_up_to_date', False)
 
                 if needs_save:
@@ -1214,6 +1291,8 @@ class HostCache():
             j['last_device_change'] = datetime_to_str(self.last_device_change[host])
         if host in self.last_tuned_profile_update:
             j['last_tuned_profile_update'] = datetime_to_str(self.last_tuned_profile_update[host])
+        if host in self.tuned_profile_names:
+            j['tuned_profile_names'] = self.tuned_profile_names[host]
         if host in self.daemons:
             for name, dd in list(self.daemons[host].items()):
                 j['daemons'][name] = dd.to_json()
@@ -1238,12 +1317,26 @@ class HostCache():
             j['last_client_files'] = dict(self.last_client_files[host])
         if host in self.scheduled_daemon_actions:
             j['scheduled_daemon_actions'] = dict(self.scheduled_daemon_actions[host])
+        if host in self.scheduled_daemon_action_forces:
+            j['scheduled_daemon_action_forces'] = dict(
+                self.scheduled_daemon_action_forces[host]
+            )
         if host in self.metadata_up_to_date:
             j['metadata_up_to_date'] = self.metadata_up_to_date[host]
         if host in self.devices:
             self.save_host_devices(host)
 
-        self.mgr.set_store(HOST_CACHE_PREFIX + host, json.dumps(j))
+        _timed_set_store(self.mgr, HOST_CACHE_PREFIX + host, json.dumps(j), 'host')
+
+    @staticmethod
+    def _devices_digest(devs: List[Dict[str, Any]], cache_size: Optional[int]) -> str:
+        # 'created' is set to the time a report was parsed, so it changes on
+        # every refresh even when the devices don't. Device.__eq__ ignores it
+        # for the same reason. The entry size limit decides the sharding, so
+        # it is part of the digest too.
+        stable = [{k: v for k, v in d.items() if k != 'created'} for d in devs]
+        payload = json.dumps([cache_size, stable], sort_keys=True, default=str)
+        return hashlib.sha256(payload.encode('utf-8')).hexdigest()
 
     def save_host_devices(self, host: str) -> None:
         host = normalize_hostname(host)
@@ -1260,6 +1353,15 @@ class HostCache():
 
         dev_cache_counter: int = 0
         cache_size: int = self.mgr.get_foreign_ceph_option('mon', 'mon_config_key_max_entry_size')
+
+        # save_host() runs on every agent report and refresh, while the
+        # device list rarely changes. Skip the write when the store already
+        # holds the same devices.
+        digest = self._devices_digest(devs, cache_size)
+        if self._persisted_devices_digest.get(host) == digest:
+            _record_store_skipped(self.mgr, 'devices')
+            return
+
         if cache_size is not None and cache_size != 0 and byte_len(json.dumps(devs)) > cache_size - 1024:
             # no guarantee all device entries take up the same amount of space
             # splitting it up so there's one more entry than we need should be fairly
@@ -1272,12 +1374,22 @@ class HostCache():
                 dev_dict: Dict[str, Any] = {'devices': dev_list}
                 if dev_cache_counter == 0:
                     dev_dict.update({'entries': len(dev_lists)})
-                self.mgr.set_store(HOST_CACHE_PREFIX + host + '.devices.'
-                                   + str(dev_cache_counter), json.dumps(dev_dict))
+                _timed_set_store(
+                    self.mgr,
+                    HOST_CACHE_PREFIX + host + '.devices.' + str(dev_cache_counter),
+                    json.dumps(dev_dict),
+                    'devices',
+                )
                 dev_cache_counter += 1
         else:
-            self.mgr.set_store(HOST_CACHE_PREFIX + host + '.devices.'
-                               + str(dev_cache_counter), json.dumps({'devices': devs, 'entries': 1}))
+            _timed_set_store(
+                self.mgr,
+                HOST_CACHE_PREFIX + host + '.devices.' + str(dev_cache_counter),
+                json.dumps({'devices': devs, 'entries': 1}),
+                'devices',
+            )
+        # only after every entry was written: a failed write retries next time
+        self._persisted_devices_digest[host] = digest
 
     def load_host_devices(self, host: str) -> List[inventory.Device]:
         dev_cache_counter: int = 0
@@ -1335,12 +1447,17 @@ class HostCache():
             del self.last_network_update[host]
         if host in self.last_device_change:
             del self.last_device_change[host]
+        self._persisted_devices_digest.pop(host, None)
         if host in self.last_tuned_profile_update:
             del self.last_tuned_profile_update[host]
+        if host in self.tuned_profile_names:
+            del self.tuned_profile_names[host]
         if host in self.daemon_config_deps:
             del self.daemon_config_deps[host]
         if host in self.scheduled_daemon_actions:
             del self.scheduled_daemon_actions[host]
+        if host in self.scheduled_daemon_action_forces:
+            del self.scheduled_daemon_action_forces[host]
         if host in self.last_client_files:
             del self.last_client_files[host]
         self.mgr.set_store(HOST_CACHE_PREFIX + host, None)
@@ -1538,6 +1655,20 @@ class HostCache():
         daemons = list(self.daemons[host].values()) if host else self._get_daemons()
         return [d for d in daemons if d.daemon_type in service_to_daemon_types(service_type)]
 
+    def get_daemons_by_daemon_type(self, daemon_type: str, host: str = '') -> List[orchestrator.DaemonDescription]:
+        """Return all daemons whose ``daemon_type`` matches *daemon_type*.
+
+        Unlike ``get_daemons_by_type()`` which accepts a *service* type
+        and maps it through ``service_to_daemon_types()``, this method
+        filters directly on ``DaemonDescription.daemon_type``.  This is
+        safe for compound service daemon types like ``haproxy`` and
+        ``keepalived`` which have no corresponding service-type key.
+        """
+        if host:
+            host = normalize_hostname(host)
+        daemons = list(self.daemons[host].values()) if host else self._get_daemons()
+        return [d for d in daemons if d.daemon_type == daemon_type]
+
     def get_daemons_by_types(self, daemon_types: List[str]) -> List[str]:
         daemon_names = []
         for daemon_type in daemon_types:
@@ -1723,12 +1854,20 @@ class HostCache():
         return True
 
     def all_host_metadata_up_to_date(self) -> bool:
-        if [h for h in self.get_hosts() if (not self.host_metadata_up_to_date(h) and not self.is_host_unreachable(h))]:
-            # this function is primarily for telling if it's safe to try and apply a service
-            # spec. Since offline/maintenance hosts aren't considered in that process anyway
-            # we don't want to return False if the host without up-to-date metadata is in one
-            # of those two categories.
-            return False
+        # this function is primarily for telling if it's safe to try and apply a service
+        # spec. Since offline/maintenance hosts aren't considered in that process anyway
+        # we don't want to return False if the host without up-to-date metadata is in one
+        # of those two categories.
+        # Build the set of unreachable hosts only once, and only if a host
+        # is out of date: in steady state every host is up to date.
+        unreachable: Optional[Set[str]] = None
+        for h in self.get_hosts():
+            if self.host_metadata_up_to_date(h):
+                continue
+            if unreachable is None:
+                unreachable = {spec.hostname for spec in self.get_unreachable_hosts()}
+            if h not in unreachable:
+                return False
         return True
 
     def add_daemon(self, host, dd):
@@ -1758,7 +1897,7 @@ class HostCache():
         return all((self.host_had_daemon_refresh(h) or h in self.mgr.offline_hosts)
                    for h in self.get_hosts())
 
-    def schedule_daemon_action(self, host: str, daemon_name: str, action: str) -> None:
+    def schedule_daemon_action(self, host: str, daemon_name: str, action: str, force: bool = False) -> None:
         assert not daemon_name.startswith('ha-rgw.')
         host = normalize_hostname(host)
         priorities = {
@@ -1770,6 +1909,10 @@ class HostCache():
             'rotate-key': 6,
         }
         existing_action = self.scheduled_daemon_actions.get(host, {}).get(daemon_name, None)
+        existing_force = self.scheduled_daemon_action_forces.get(
+            host, {}
+        ).get(daemon_name, False)
+
         if existing_action and priorities[existing_action] > priorities[action]:
             logger.debug(
                 f'skipping {action}ing {daemon_name}, cause {existing_action} already scheduled.')
@@ -1778,6 +1921,24 @@ class HostCache():
         if host not in self.scheduled_daemon_actions:
             self.scheduled_daemon_actions[host] = {}
         self.scheduled_daemon_actions[host][daemon_name] = action
+
+        if force and action == 'redeploy':
+            self.scheduled_daemon_action_forces.setdefault(host, {})[
+                daemon_name
+            ] = True
+        elif not (
+            action == 'redeploy'
+            and existing_action == 'redeploy'
+            and existing_force
+        ):
+            self.scheduled_daemon_action_forces.get(host, {}).pop(
+                daemon_name, None
+            )
+            if (
+                host in self.scheduled_daemon_action_forces
+                and not self.scheduled_daemon_action_forces[host]
+            ):
+                del self.scheduled_daemon_action_forces[host]
 
     def rm_scheduled_daemon_action(self, host: str, daemon_name: str) -> bool:
         host = normalize_hostname(host)
@@ -1788,12 +1949,31 @@ class HostCache():
                 found = True
             if not self.scheduled_daemon_actions[host]:
                 del self.scheduled_daemon_actions[host]
+
+        if host in self.scheduled_daemon_action_forces:
+            self.scheduled_daemon_action_forces[host].pop(
+                daemon_name, None
+            )
+            if not self.scheduled_daemon_action_forces[host]:
+                del self.scheduled_daemon_action_forces[host]
+
         return found
 
     def get_scheduled_daemon_action(self, host: str, daemon: str) -> Optional[str]:
         assert not daemon.startswith('ha-rgw.')
         host = normalize_hostname(host)
         return self.scheduled_daemon_actions.get(host, {}).get(daemon)
+
+    def get_scheduled_daemon_action_force(
+        self,
+        host: str,
+        daemon: str,
+    ) -> bool:
+        assert not daemon.startswith('ha-rgw.')
+        host = normalize_hostname(host)
+        return self.scheduled_daemon_action_forces.get(
+            host, {}
+        ).get(daemon, False)
 
     def get_host_network_ips(self, host: str) -> List[str]:
         host = normalize_hostname(host)
@@ -1881,10 +2061,15 @@ class NodeProxyCache:
         if hostname is None:
             return list(self.data.keys())
         if hostname not in self.data:
-            raise OrchestratorError(
+            raise HardwareNoReport(
                 f"Host '{hostname}' has no node-proxy data (unknown host or node-proxy not running)."
             )
         return [hostname]
+
+    def list_hosts(self) -> List[str]:
+        # Returns hosts with a complete node-proxy report; no blobs loaded.
+        return sorted(host for host, report in self.data.items()
+                      if all(key in report for key in NODE_PROXY_REPORT_KEYS))
 
     def fullreport(self, **kw: Any) -> Dict[str, Any]:
         """
@@ -1969,10 +2154,8 @@ class NodeProxyCache:
         _result = {}
 
         for host in hosts:
-            try:
-                _result[host] = self.data[host]['status'][endpoint]
-            except KeyError:
-                raise KeyError(f'Invalid host {host} or component {endpoint}.')
+            status = self.data[host].get('status', {})
+            _result[host] = status.get(endpoint, {})
         return _result
 
     def firmware(self, **kw: Any) -> Dict[str, Any]:
@@ -2050,6 +2233,8 @@ class AgentCache():
         self.agent_keys = {}  # type: Dict[str, str]
         self.agent_ports = {}  # type: Dict[str, int]
         self.sending_agent_message = {}  # type: Dict[str, bool]
+        # host -> value last written to the store for that agent
+        self._persisted_agent = {}  # type: Dict[str, str]
 
     def load(self):
         # type: () -> None
@@ -2069,8 +2254,10 @@ class AgentCache():
                     conf_deps['last_config'] = str_to_datetime(conf_deps['last_config'])
                 self.agent_config_deps[host] = conf_deps
                 self.agent_counter[host] = int(j.get('agent_counter', 1))
-                self.agent_timestamp[host] = str_to_datetime(
-                    j.get('agent_timestamp', datetime_to_str(datetime_now())))
+                # Older releases persisted 'agent_timestamp' on every report.
+                # It is no longer written, so a stored value can be arbitrarily
+                # old: ignore it. _agent_down() starts the clock for a host
+                # with no timestamp, as it did after a failover before.
                 self.agent_keys[host] = str(j.get('agent_keys', ''))
                 agent_port = int(j.get('agent_ports', 0))
                 if agent_port:
@@ -2102,10 +2289,48 @@ class AgentCache():
             j['agent_keys'] = self.agent_keys[host]
         if host in self.agent_ports:
             j['agent_ports'] = self.agent_ports[host]
-        if host in self.agent_timestamp:
-            j['agent_timestamp'] = datetime_to_str(self.agent_timestamp[host])
 
-        self.mgr.set_store(AGENT_CACHE_PREFIX + host, json.dumps(j))
+        # save_agent() runs on every agent report. The last-report time is not
+        # persisted (it would make every report a mon write), so in steady
+        # state nothing here changes and the write is skipped.
+        value = json.dumps(j)
+        if self._persisted_agent.get(host) == value:
+            _record_store_skipped(self.mgr, 'agent')
+            return
+        _timed_set_store(self.mgr, AGENT_CACHE_PREFIX + host, value, 'agent')
+        self._persisted_agent[host] = value
+
+    def rm_agent(self, host: str) -> None:
+        """
+        Forget everything about the agent on `host`, in memory and in the
+        store. Called when the agent daemon or the host is removed, so a
+        later agent on that host starts from scratch (keyring, counter,
+        listener port) instead of inheriting stale state.
+        """
+        host = normalize_hostname(host)
+        for d in self._per_host_maps():
+            d.pop(host, None)
+        self.mgr.set_store(AGENT_CACHE_PREFIX + host, None)
+        # The stored entry is gone: forget what was last written, so the
+        # next save_agent() for this host is not skipped as unchanged.
+        self._persisted_agent.pop(host, None)
+
+    def rm_all_agents(self) -> None:
+        hosts: Set[str] = set()
+        for d in self._per_host_maps():
+            hosts.update(d.keys())
+        for host in hosts:
+            self.rm_agent(host)
+
+    def _per_host_maps(self) -> List[Dict[str, Any]]:
+        return [
+            self.agent_config_deps,
+            self.agent_counter,
+            self.agent_timestamp,
+            self.agent_keys,
+            self.agent_ports,
+            self.sending_agent_message,
+        ]
 
     def update_agent_config_deps(self, host: str, deps: List[str], stamp: datetime.datetime) -> None:
         self.agent_config_deps[host] = {
@@ -2125,13 +2350,14 @@ class AgentCache():
         return True
 
     def agent_config_successfully_delivered(self, daemon_spec: CephadmDaemonDeploySpec) -> None:
-        # agent successfully received new config (HTTP ACK or successful SSH
+        # Agent successfully received new config (HTTP ACK or successful SSH
         # deploy/reconfig). Only call this after confirmed delivery so
         # last_deps tracks what the agent actually has.
+        # Agent_timestamp get refreshed in handle_metadata(). This HTTP/SSH
+        # config delivery means the agent got new deps, not that it is reporting.
         assert daemon_spec.daemon_type == 'agent'
         self.update_agent_config_deps(
             daemon_spec.host, daemon_spec.deps, datetime_now())
-        self.agent_timestamp[daemon_spec.host] = datetime_now()
         self.agent_counter[daemon_spec.host] = 1
         self.save_agent(daemon_spec.host)
         self.mgr.log.debug(

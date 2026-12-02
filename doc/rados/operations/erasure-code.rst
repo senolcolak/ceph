@@ -62,11 +62,17 @@ profile can be displayed with this command:
    
 ::
 
+   crush-device-class=
+   crush-failure-domain=host
+   crush-root=default
+   crush-zone-failure-domain=datacenter
    k=2
    m=2
    plugin=isa
-   crush-failure-domain=host
    technique=reed_sol_van
+
+The ``crush-*`` keys are where erasure-coded pools that name no profile are
+placed (see :ref:`pool-creation-defaults`).
 
 .. note::
   The profile just displayed is for the *default* erasure-coded pool, not the
@@ -172,6 +178,7 @@ no two *chunks* are stored in the same rack.
 More information can be found in the :ref:`erasure-code-profiles`
 documentation.
 
+.. _rados_ops_erasure_coding_overwrites:
 
 Erasure Coding with Overwrites
 ------------------------------
@@ -187,12 +194,8 @@ data in an erasure-coded pool:
 
     ceph osd pool set ec_pool allow_ec_overwrites true
 
-This can be enabled only on a pool residing on BlueStore OSDs, since
-BlueStore's checksumming is used during deep scrubs to detect bitrot
-and other corruption. Using Filestore with EC overwrites is not only
-unsafe, but it also results in lower performance compared to BlueStore.
-Moreover, Filestore is deprecated and any Filestore OSDs in your cluster
-should be migrated to BlueStore.
+Erasure-coded overwrites rely on BlueStore's checksumming, which deep scrubs
+use to detect bitrot and other corruption.
 
 There is no downside to enabling EC overwrites, so it is best practice to
 routinely do so.
@@ -215,9 +218,12 @@ Erasure Coding Optimizations
 ----------------------------
 
 Since Tentacle, an erasure-coded pool may have optimizations enabled
-with a per-pool setting. This improves performance for smaller I/Os and
-eliminates padding, which can significantly reduce space amplification
-and wasted capacity:
+with a per-pool setting. These optimizations, known collectively as
+*FastEC*, add support for partial reads and partial writes: small
+reads are served directly from the relevant shards, and small writes
+no longer require reading and rewriting the full stripe. This improves
+performance for smaller I/Os and eliminates padding, significantly
+reducing space amplification and wasted capacity:
 
 .. prompt:: bash $
 
@@ -235,17 +241,32 @@ to default for new pools using the central configuration option
 enabled for a pool it cannot be disabled because it changes how new data is
 stored.
 
-The flag cannot be set unless all the Monitors and OSDs have been
+Neither ``allow_ec_optimizations`` nor
+:confval:`osd_pool_default_flag_ec_optimizations` enables
+``allow_ec_overwrites``. Enable ``allow_ec_overwrites`` on each erasure-coded
+pool that RBD or CephFS will use, or to which librados clients will write
+parts of objects, as described in :ref:`rados_ops_erasure_coding_overwrites`.
+
+Optimizations cannot be enabled unless all the Monitors and OSDs have been
 upgraded to Tentacle or later. Optimizations can be enabled and used without
 upgrading gateways and clients.
 
-Optimizations are currently only supported with the Jerasure and ISA-L plugins
-when using the ``reed_sol_van`` technique (these are the old and current
-defaults and are the most widely used plugins and technique). Attempting to
-set the flag for a pool using an unsupported combination of plugin and
-technique is blocked with an error message.
+Optimizations are currently only supported with the ISA-L plugin and with
+the Jerasure plugin when using the ``reed_sol_van`` technique (these are
+the current and previous default plugins and the most widely used
+technique). Prefer ISA-L for new pools: it is the default plugin for
+pools created on Tentacle or later, and the Jerasure library is no
+longer maintained. Attempting to set the flag for a pool using an
+unsupported combination of plugin and technique, such as CLAY, LRC, or
+SHEC, is blocked with an error message.
 
 The default stripe unit is 4K which works well for standard EC pools.
+A pool over two zones (``num_zones`` 2) is always optimized. Its stripe unit
+is 16K unless :confval:`osd_pool_erasure_code_stripe_unit` is set or its
+profile sets ``stripe_unit``.
+The stripe unit must be a multiple of 4 KiB for optimizations to be
+enabled; enabling the flag on a pool with any other stripe unit is
+rejected.
 For the majority of I/O workloads it is recommended to increase the stripe
 unit to at least 16K when using optimizations. Performance testing
 shows that 16K is the best choice for general purpose I/O workloads. Increasing
@@ -282,7 +303,7 @@ and when performing cluster recovery or backfill.
 Below is a table showing the overhead factors for various values of ``k`` and ``m``.
 As ``k`` increases above ``4``, the incremental space amplification gain
 experiences diminishing returns but the performance impact grows proportionally.
-We recommend that you do not choose a profile with ``k`` > ``4` or ``m`` > 2 unless
+We recommend that you do not choose a profile with ``k`` > ``4`` or ``m`` > ``2`` unless
 and until you fully understand the ramifications, including the number of
 failure domains your cluster topology presents.  If  you choose ``m=1``,
 expect data unavailability during maintenance and data loss when component

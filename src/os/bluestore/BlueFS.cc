@@ -158,7 +158,7 @@ private:
           f->dump_int("free", free);
           f->dump_int("bluefs_used", used);
           if (bluefs->is_shared_alloc(dev)) {
-            size_t avail = bluefs->probe_alloc_avail(dev, alloc_size);
+            uint64_t avail = bluefs->probe_alloc_avail(dev, alloc_size);
             f->dump_int("bluefs max available", avail);
           }
           f->close_section();
@@ -4291,7 +4291,12 @@ void BlueFS::append_try_flush(FileWriter *h, const char* buf, size_t len)/*_WF_L
       h->envelope_head_filler = h->append_hole(File::envelope_t::head_size());
       uint32_t pos1 = h->get_effective_write_pos() - File::envelope_t::head_size();
       uint32_t pos2 = reinterpret_cast<uintptr_t>(h->envelope_head_filler.c_str());
-      ceph_assert(p2aligned(pos1 ^ pos2, CEPH_PAGE_SIZE));
+      // Buffer memory must mirror the on-disk position, but only up to
+      // the smaller of the page size (alignment of fresh appender
+      // chunks) and the block size (padding granularity of envelope
+      // flushes) - the two can differ in either direction.
+      ceph_assert(p2aligned(pos1 ^ pos2,
+                            std::min<uint32_t>(CEPH_PAGE_SIZE, super.block_size)));
     }
     size_t max_size = 1ull << 30; // cap to 1GB
     while (len > 0) {
@@ -4387,9 +4392,8 @@ uint64_t BlueFS::_flush_special(FileWriter *h)
   return new_data;
 }
 
-int BlueFS::truncate(FileWriter *h, uint64_t offset)/*_WF_L*/
+int BlueFS::truncate(FileWriter *h, uint64_t offset) /*_WF_WLDF*/
 {
-  auto t0 = mono_clock::now();
   std::lock_guard hl(h->lock);
   auto& fnode = h->file->fnode;
 
@@ -4419,6 +4423,34 @@ int BlueFS::truncate(FileWriter *h, uint64_t offset)/*_WF_L*/
       offset = h->file->fnode.size;
     }
   }
+  return _truncate_LDF(h, offset);
+}
+
+int BlueFS::truncate_unused(FileWriter *h) /*_WF_WLDF*/
+{
+  std::lock_guard hl(h->lock);
+
+  // we never truncate internal log files
+  ceph_assert(h->file->fnode.ino > 1);
+
+  if (h->get_buffer_length()) {
+    int r = _flush_F(h, true);
+    if (r < 0)
+      return r;
+  }
+  // Everything this file will ever hold has been flushed by now, so truncating
+  // it to its current size gives back exactly the tail that preallocate() has
+  // reserved and that was never written to. This works for envelope mode files
+  // too, as fnode.size is the on-disk size there as well.
+  dout(10) << __func__ << " file " << h->file->fnode << dendl;
+  return _truncate_LDF(h, h->file->fnode.size);
+}
+
+int BlueFS::_truncate_LDF(FileWriter *h, uint64_t offset) /*_WF_WLDF*/
+{
+  auto t0 = mono_clock::now();
+  ceph_assert(ceph_mutex_is_locked(h->lock));
+  auto& fnode = h->file->fnode;
   if (offset > fnode.size) {
     ceph_abort_msg("truncate up not supported");
   }
@@ -4427,6 +4459,7 @@ int BlueFS::truncate(FileWriter *h, uint64_t offset)/*_WF_L*/
   {
     std::lock_guard ll(log.lock);
     std::lock_guard dl(dirty.lock);
+    std::lock_guard fl(h->file->lock);
     if (h->file->deleted) {
       dout(10) << __func__ << " deleted, no-op" << dendl;
       return 0;
@@ -5478,13 +5511,13 @@ void BlueFS::_check_vselector_LNF() {
   delete vs;
 }
 
-size_t BlueFS::probe_alloc_avail(int dev, uint64_t alloc_size)
+uint64_t BlueFS::probe_alloc_avail(int dev, uint64_t alloc_size)
 {
-  size_t total = 0;
-  auto iterated_allocation = [&](size_t off, size_t len) {
+  uint64_t total = 0;
+  auto iterated_allocation = [&](uint64_t off, uint64_t len) {
     //only count in size that is alloc_size aligned
-    size_t dist_to_alignment;
-    size_t offset_in_block = off & (alloc_size - 1);
+    uint64_t dist_to_alignment;
+    uint64_t offset_in_block = off & (alloc_size - 1);
     if (offset_in_block == 0)
       dist_to_alignment = 0;
     else
@@ -5515,7 +5548,7 @@ void BlueFS::trim_free_space(const string& type, std::ostream& outss)
     ceph_assert(len > 0);
     interval_set<uint64_t> to_discard;
     to_discard.union_insert(off, len);
-    bdev[bdev_id]->try_discard(to_discard, false);
+    bdev[bdev_id]->try_discard(to_discard, false, true);
   };
   if (!bdev[bdev_id]) {
     outss << "device " << type << " is not configured";

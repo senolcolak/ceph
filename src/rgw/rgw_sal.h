@@ -289,6 +289,8 @@ class DataProcessorFactory {
                          optional_yield y) = 0;
   virtual RGWGetObj_Filter* get_filter() = 0;
   virtual bool need_copy_data() = 0;
+  // true when the data is decrypted or encrypted
+  virtual bool need_crypt() { return need_copy_data(); }
   virtual void finalize_attrs(Attrs& attrs) { /* default implementation does nothing */ }
 
   /*
@@ -622,7 +624,8 @@ class Driver {
     /** Get default quota info.  Used as fallback if a user or bucket has no quota set*/
     virtual void get_quota(RGWQuota& quota) = 0;
     /** Get global rate limit configuration*/
-    virtual void get_ratelimit(RGWRateLimitInfo& bucket_ratelimit, RGWRateLimitInfo& user_ratelimit, RGWRateLimitInfo& anon_ratelimit) = 0;
+    virtual void get_ratelimit(RGWRateLimitInfo& bucket_ratelimit, RGWRateLimitInfo& user_ratelimit,
+      RGWRateLimitInfo& account_ratelimit, RGWRateLimitInfo& anon_ratelimit) = 0;
     /** Enable or disable a set of bucket.  e.g. if a User is suspended */
     virtual int set_buckets_enabled(const DoutPrefixProvider* dpp, std::vector<rgw_bucket>& buckets, bool enabled, optional_yield y) = 0;
     /** Get a new request ID */
@@ -729,6 +732,19 @@ class Driver {
     /** Check to see if this placement rule is valid */
     virtual bool valid_placement(const rgw_placement_rule& rule) = 0;
 
+    /** Load a VectorBucket by key.  Queries driver for vector bucket info.  On -ENOENT, the
+     * bucket must still be allocated to support bucket->create(). */
+    virtual int load_vector_bucket(const DoutPrefixProvider* dpp, const rgw_bucket& b,
+                            std::unique_ptr<VectorBucket>* bucket, optional_yield y) = 0;
+    /** List the vector buckets of a given owner. "ns" is the namespace of the vector
+     * buckets: the ID of the account when the owner is an account, and the tenant
+     * of the owner otherwise */
+    virtual int list_vector_buckets(const DoutPrefixProvider* dpp,
+			     const rgw_owner& owner, const std::string& ns,
+			     const std::string& marker, const std::string& end_marker,
+			     uint64_t max, BucketList& buckets,
+			     optional_yield y) = 0;
+
     /** Shut down background tasks, to be called while Asio is running. */
     virtual void shutdown(void) { };
 
@@ -831,6 +847,7 @@ class User {
 
     /* dang temporary; will be removed when User is complete */
     virtual RGWUserInfo& get_info() = 0;
+    virtual const RGWUserInfo& get_info() const = 0;
 
     /** Print the User to @a out */
     virtual void print(std::ostream& out) const = 0;
@@ -1247,6 +1264,7 @@ class Object {
                const ceph::real_time* mod_ptr, const ceph::real_time* unmod_ptr,
                bool high_precision_time,
                const char* if_match, const char* if_nomatch,
+               const char* dest_if_match, const char* dest_if_nomatch,
                AttrsMod attrs_mod, bool copy_if_newer, Attrs& attrs,
                RGWObjCategory category, uint64_t olh_epoch,
 	       boost::optional<ceph::real_time> delete_at,
@@ -1290,6 +1308,8 @@ class Object {
 
     /** Load the object state for this object. */
     virtual int load_obj_state(const DoutPrefixProvider* dpp, optional_yield y, bool follow_olh = true) = 0;
+    /** Apply pending olh log entries left by deletes with FLAG_SKIP_UPDATE_OLH */
+    virtual int update_olh(const DoutPrefixProvider* dpp, optional_yield y, uint32_t flags) = 0;
     /** Set attributes for this object from the backing store.  Attrs can be set or
      * deleted.  @note the attribute APIs may be revisited in the future. */
     virtual int set_obj_attrs(const DoutPrefixProvider* dpp, Attrs* setattrs, Attrs* delattrs, optional_yield y, uint32_t flags) = 0;
@@ -1971,6 +1991,9 @@ public:
 
   virtual void set_lua_background(rgw::lua::Background* background) = 0;
 };
+
+// VectorBucket aliases Bucket (rgw_sal_fwd.h). Use Driver::load_vector_bucket()
+// to resolve its entrypoint before using the common object interface.
 
 /** @} namespace rgw::sal in group RGWSAL */
 } } // namespace rgw::sal

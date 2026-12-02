@@ -6,6 +6,7 @@
 #include <string_view>
 
 #include <boost/asio.hpp>
+#include <boost/system/error_code.hpp>
 #include <boost/process/v1.hpp>
 #include <boost/process/v1/child.hpp>
 #include <boost/process/v1/env.hpp>
@@ -146,7 +147,7 @@ ProgressTracker::get_progress_status(const float progress) const
                               : "calculating";
 
     return fmt::format(
-        "{}/{} objects ({:.2f}%%), ETA: {}", current_processed,
+        "{}/{} objects ({:.2f}%), ETA: {}", current_processed,
         current_total, progress, eta_str);
   } else {
     return fmt::format("{} objects", current_processed);

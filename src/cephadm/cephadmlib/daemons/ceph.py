@@ -40,6 +40,63 @@ from ..net_utils import get_hostname, get_ip_addresses
 logger = logging.getLogger()
 
 
+def _auth_entity_from_keyring(keyring: Optional[str]) -> Optional[str]:
+    """Return the first [entity] section in a keyring, if one is present."""
+    if not isinstance(keyring, str):
+        return None
+    for line in keyring.splitlines():
+        line = line.strip()
+        if len(line) > 2 and line.startswith('[') and line.endswith(']'):
+            return line[1:-1].strip()
+    return None
+
+
+def _auth_entity_from_keyring_file(keyring_path: str) -> Optional[str]:
+    """Return the first [entity] section in a keyring file, if readable."""
+    try:
+        with open(keyring_path, 'r') as f:
+            return _auth_entity_from_keyring(f.read())
+    except OSError:
+        return None
+
+
+def _valid_crash_entity(entity: str) -> bool:
+    if not entity.startswith('client.crash.') or entity == 'client.crash.':
+        return False
+    if any(char in entity for char in '/\n\r\t '):
+        return False
+    if '..' in entity:
+        return False
+    return True
+
+
+def crash_client_name(ctx: CephadmContext, ident: DaemonIdentity) -> str:
+    """Return the cephx entity ceph-crash must authenticate as.
+
+    ``get_unique_name()`` strips a domain suffix from the daemon id, but the
+    mgr creates the key as ``client.crash.<inventory host>``. On a host
+    registered by FQDN those names differ, and passing the short daemon id to
+    ``ceph-crash -n`` makes every post fail. Prefer the auth entity the mgr
+    passes in the deploy payload, then the deployed keyring (from the deploy
+    payload, or already on disk), so ``-n`` and the keyring filename match
+    the key.
+    """
+    candidates = (
+        # auth entity explicitly passed by the mgr in the deploy payload
+        getattr(ctx, 'auth_entity', None),
+        # keyring blob passed in the deploy payload
+        _auth_entity_from_keyring((fetch_configs(ctx) or {}).get('keyring')),
+        # keyring already deployed at <data_dir>/keyring
+        _auth_entity_from_keyring_file(
+            os.path.join(ident.data_dir(ctx.data_dir), 'keyring')
+        ),
+    )
+    for entity in candidates:
+        if entity and _valid_crash_entity(entity):
+            return entity
+    return 'client.crash.%s' % ident.daemon_id
+
+
 @register_daemon_form
 class Ceph(ContainerDaemonForm):
     _daemons = (
@@ -185,12 +242,19 @@ class Ceph(ContainerDaemonForm):
             'crash',
             'ceph-exporter',
         ]:
-            # these do not search for their keyrings in a data directory
-            mounts[
-                data_dir + '/keyring'
-            ] = '/etc/ceph/ceph.client.%s.%s.keyring' % (
-                ident.daemon_type,
-                ident.daemon_id,
+            # these do not search for their keyrings in a data directory.
+            # Ceph opens /etc/ceph/$cluster.$name.keyring, where $name is the
+            # entity passed to -n. Crash keys use the inventory hostname,
+            # which is not always the daemon id.
+            if ident.daemon_type == 'crash':
+                client_name = crash_client_name(ctx, ident)
+            else:
+                client_name = 'client.%s.%s' % (
+                    ident.daemon_type,
+                    ident.daemon_id,
+                )
+            mounts[data_dir + '/keyring'] = (
+                '/etc/ceph/ceph.%s.keyring' % client_name
             )
         return mounts
 
@@ -291,7 +355,7 @@ class Ceph(ContainerDaemonForm):
         elif ident.daemon_type == 'cephfs-mirror':
             name = 'client.cephfs-mirror.%s' % ident.daemon_id
         elif ident.daemon_type == 'crash':
-            name = 'client.crash.%s' % ident.daemon_id
+            name = crash_client_name(ctx, ident)
         elif ident.daemon_type in ['mon', 'mgr', 'mds', 'osd']:
             name = ident.daemon_name
         else:
@@ -503,11 +567,14 @@ echo "$DM_CRYPT_KEY" | cryptsetup luksOpen $LV_PATH $DEV_NAME
             )
             with write_new(helper_script_path, perms=0o700) as f:
                 f.write(cryptsetup_action)
+            # run the helper with bash instead of executing it, since the
+            # host's /tmp may be mounted noexec
             cryptsetup_open_container = CephContainer(
                 ctx,
                 image=ctx.image,
                 privileged=True,
-                entrypoint='/tmp/cryptsetup_action.sh',
+                entrypoint='/bin/bash',
+                args=['/tmp/cryptsetup_action.sh'],
                 volume_mounts={
                     '/dev': '/dev',
                     helper_script_path: '/tmp/cryptsetup_action.sh',
@@ -779,6 +846,77 @@ class CephExporter(ContainerDaemonForm):
         populate_files(ssl_dir, cert_files, uid, gid)
 
 
+def update_osd_bluestore_affinity(
+    ctx: CephadmContext, daemon_name: str, service_name: str
+) -> None:
+    """Update osdspec_affinity via ceph-bluestore-tool set-label-key.
+
+    ceph-bluestore-tool only exists inside the Ceph container image, so we
+    spin up an ephemeral privileged container to run it. The block device is
+    held exclusively by the running OSD (EBUSY), so the container is stopped
+    first and restarted afterwards. The host root is mounted at /rootfs inside
+    the container, so the block symlink is prefixed accordingly.
+    """
+    osd_data_dir = os.path.join(ctx.data_dir, ctx.fsid, daemon_name)
+    block_path = os.path.join(osd_data_dir, 'block')
+
+    if not os.path.exists(block_path):
+        raise Error(
+            f'Block device not found at {block_path} for {daemon_name}'
+        )
+
+    # daemon_name is "osd.3" (type="osd", id="3")
+    daemon_type, daemon_id = daemon_name.split('.', 1)
+    ident = DaemonIdentity(ctx.fsid, daemon_type, daemon_id)
+
+    logger.info(
+        f'Stopping {ident.container_name} to update osdspec_affinity bdev label'
+    )
+    call(
+        ctx,
+        [ctx.container_engine.path, 'stop', ident.container_name],
+        verbosity=CallVerbosity.QUIET_UNLESS_ERROR,
+    )
+    try:
+        block_path_in_container = '/rootfs' + block_path
+        c = CephContainer(
+            ctx,
+            image=ctx.image,
+            privileged=True,
+            entrypoint='ceph-bluestore-tool',
+            args=[
+                '--dev',
+                block_path_in_container,
+                'set-label-key',
+                '-k',
+                'osdspec_affinity',
+                '-v',
+                service_name,
+            ],
+            volume_mounts=get_ceph_mounts_for_type(ctx, ctx.fsid, 'osd'),
+        )
+        _, err, ret = call(
+            ctx,
+            c.run_cmd(),
+            verbosity=CallVerbosity.QUIET_UNLESS_ERROR,
+        )
+        if ret:
+            raise Error(
+                f'ceph-bluestore-tool set-label-key failed for {daemon_name} '
+                f'(osdspec_affinity={service_name}): {err}'
+            )
+        logger.debug(
+            f'Updated osdspec_affinity={service_name} for {daemon_name}'
+        )
+    finally:
+        logger.info(f'Restarting {ident.unit_name}')
+        call(
+            ctx,
+            ['systemctl', 'start', ident.unit_name],
+            verbosity=CallVerbosity.QUIET_UNLESS_ERROR,
+        )
+
+
 def get_ceph_mounts_for_type(
     ctx: CephadmContext, fsid: str, daemon_type: str
 ) -> Dict[str, str]:
@@ -832,9 +970,9 @@ def get_ceph_mounts_for_type(
                 logger.error(
                     f'Cluster directory {cluster_dir} does not exist.'
                 )
-    if daemon_type == 'osd':
-        mounts['/'] = '/rootfs'
-    elif daemon_type == 'ceph-volume':
+    # rslave: host umounts must propagate, else a host mount (e.g. FUSE)
+    # made before the container started stays pinned by its mount ns
+    if daemon_type in ('osd', 'ceph-volume'):
         mounts['/'] = '/rootfs:rslave'
 
     try:

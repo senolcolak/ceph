@@ -15,6 +15,7 @@ struct Cap;
 struct Inode;
 struct CapSnap;
 struct MetaRequest;
+class Context;
 
 struct MetaSession {
   mds_rank_t mds_num;
@@ -48,6 +49,9 @@ struct MetaSession {
   bool readonly = false;
 
   std::vector<Context*> waiting_for_open;
+  // MDS pushes received before the session OPEN reply; see
+  // Client::maybe_defer_mds_msg().
+  std::vector<MessageConstRef> deferred_msgs;
 
   xlist<Cap*> caps;
   // dirty_list keeps all the dirty inodes before flushing in current session.

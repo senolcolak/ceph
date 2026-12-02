@@ -100,6 +100,7 @@ ReplicatedRecoveryBackend::maybe_push_shards(
         msg->pgid = pg.get_pgid();
         msg->map_epoch = pg.get_osdmap_epoch();
         msg->min_epoch = pg.get_last_peering_reset();
+        msg->is_repair = pg.get_peering_state().is_repair();
         msg->pushes.push_back(std::move(push));
         msg->set_priority(pg.get_recovery_op_priority());
         seastar::future<> push_future = get_recovering(soid).wait_for_pushes(shard);
@@ -134,12 +135,7 @@ ReplicatedRecoveryBackend::maybe_push_shards(
     if (recovery.obc) {
       recovery.obc->drop_recovery_read();
     }
-    for (auto& kv : recovery.pushing) {
-      kv.second.clone_lock_manager.release_locks();
-    }
-    if (recovery.pull_info) {
-      recovery.pull_info->clone_lock_manager.release_locks();
-    }
+    recovery.drop_clone_locks();
     recovering.erase(soid);
     return seastar::make_exception_future<>(e);
   });
@@ -271,14 +267,19 @@ RecoveryBackend::on_local_recover_persist(
     ceph::os::Transaction(),
     [FNAME, this, soid, &_recovery_info, is_delete, epoch_frozen](auto &t) {
     return pg.get_recovery_handler()->on_local_recover(
-      soid, _recovery_info, is_delete, t
+      soid, _recovery_info, is_delete, t,
+      pg.get_peering_state().is_repair()
     ).then_interruptible([FNAME, this, &t] {
       DEBUGDPP("submitting transaction", pg);
       return crimson::os::with_store_do_transaction(
         shard_services.get_store(pg.get_store_index()),
         coll, std::move(t));
     }).then_interruptible(
-      [this, epoch_frozen, last_complete = pg.get_info().last_complete] {
+      [this, epoch_frozen, last_complete = pg.get_info().last_complete,
+       version = _recovery_info.version] {
+      // Only now is the recovered/deleted object actually durable in the
+      // local object store; let a waiting scrub chunk scan proceed against it.
+      pg.scrubber.on_log_update(version);
       pg.get_recovery_handler()->_committed_pushed_object(epoch_frozen, last_complete);
       return seastar::make_ready_future<>();
     });
@@ -391,8 +392,7 @@ ReplicatedRecoveryBackend::prep_push_to_replica(
   auto& recovery_waiter = get_recovering(soid);
   auto& obc = recovery_waiter.obc;
   SnapSet push_info_ss; // only populated if soid is_snap()
-  crimson::osd::subsets_t subsets;
-  RecoveryCloneLockManager clone_lock_manager;
+  clone_overlap_commit_t committed;
   const auto& missing =
     pg.get_shard_missing().find(pg_shard)->second;
 
@@ -407,12 +407,12 @@ ReplicatedRecoveryBackend::prep_push_to_replica(
       DEBUGDPP("missing head {}, pushing raw clone",
 	       pg, head);
       if (obc->obs.oi.size) {
-        subsets.data_subset.insert(0, obc->obs.oi.size);
+        committed.subsets.data_subset.insert(0, obc->obs.oi.size);
       }
       return prep_push(soid,
                        need,
                        pg_shard,
-                       subsets,
+                       committed.subsets,
                        push_info_ss);
     }
     auto ssc = obc->ssc;
@@ -420,35 +420,33 @@ ReplicatedRecoveryBackend::prep_push_to_replica(
     push_info_ss = ssc->snapset;
     DEBUGDPP("snapset is {}", pg, ssc->snapset);
 
-    subsets = commit_clone_overlap_plan(
+    committed = commit_clone_overlap_plan(
       crimson::osd::calc_clone_subsets(
         ssc->snapset, soid,
         missing,
         // get_peer_info() asserts `peer_info` existence.
         pg.get_peering_state().get_peer_info(
-          pg_shard).last_backfill),
-      clone_lock_manager);
+          pg_shard).last_backfill));
   } else if (soid.snap == CEPH_NOSNAP) {
     // pushing head or unversioned object.
     // base this on partially on replica's clones?
     auto ssc = obc->ssc;
     ceph_assert(ssc);
     DEBUGDPP("snapset is {}", pg, ssc->snapset);
-    subsets = commit_clone_overlap_plan(
+    committed = commit_clone_overlap_plan(
       crimson::osd::calc_head_subsets(
         obc->obs.oi.size,
         ssc->snapset, soid,
         missing,
         pg.get_peering_state().get_peer_info(
-          pg_shard).last_backfill),
-      clone_lock_manager);
+          pg_shard).last_backfill));
   }
   return prep_push(soid,
                    need,
                    pg_shard,
-                   subsets,
+                   committed.subsets,
                    push_info_ss,
-                   std::move(clone_lock_manager));
+                   std::move(committed.clone_locks));
 }
 
 RecoveryBackend::interruptible_future<PushOp>
@@ -458,7 +456,7 @@ ReplicatedRecoveryBackend::prep_push(
   pg_shard_t pg_shard,
   const crimson::osd::subsets_t& subsets,
   const SnapSet push_info_ss,
-  RecoveryCloneLockManager&& clone_lock_manager)
+  std::vector<ObjectContextLoader::Manager>&& clone_locks)
 {
   LOG_PREFIX(ReplicatedRecoveryBackend::prep_push);
   DEBUGDPP("{}, {}", pg, soid, need);
@@ -472,7 +470,7 @@ ReplicatedRecoveryBackend::prep_push(
   assert(missing_iter != pmissing_iter->second.get_items().end());
 
   push_info.obc = obc;
-  push_info.clone_lock_manager = std::move(clone_lock_manager);
+  push_info.clone_locks = std::move(clone_locks);
   push_info.recovery_info.size = obc->obs.oi.size;
   push_info.recovery_info.copy_subset = subsets.data_subset;
   push_info.recovery_info.clone_subset = subsets.clone_subsets;
@@ -516,8 +514,10 @@ void ReplicatedRecoveryBackend::prepare_pull(
   assert(iter != locs.end());
   pg_shard_t fromshard = *(iter);
 
-  pull_op.recovery_info =
-    set_recovery_info(soid, head_obc->ssc, pull_info.clone_lock_manager);
+  auto [recovery_info, clone_locks] =
+    set_recovery_info(soid, head_obc->ssc);
+  pull_op.recovery_info = std::move(recovery_info);
+  pull_info.clone_locks = std::move(clone_locks);
   pull_op.soid = soid;
   pull_op.recovery_progress.data_complete = false;
   pull_op.recovery_progress.omap_complete =
@@ -532,24 +532,25 @@ void ReplicatedRecoveryBackend::prepare_pull(
   pull_info.recovery_progress = pull_op.recovery_progress;
 }
 
-ObjectRecoveryInfo ReplicatedRecoveryBackend::set_recovery_info(
+ReplicatedRecoveryBackend::pull_recovery_info_t
+ReplicatedRecoveryBackend::set_recovery_info(
   const hobject_t& soid,
-  const crimson::osd::SnapSetContextRef ssc,
-  RecoveryCloneLockManager& clone_lock_manager)
+  const crimson::osd::SnapSetContextRef ssc)
 {
   LOG_PREFIX(ReplicatedRecoveryBackend::set_recovery_info);
   pg_missing_tracker_t local_missing = pg.get_local_missing();
   const auto missing_iter = local_missing.get_items().find(soid);
   ObjectRecoveryInfo recovery_info;
+  std::vector<ObjectContextLoader::Manager> clone_locks;
   if (soid.is_snap()) {
     assert(!local_missing.is_missing(soid.get_head()));
     assert(ssc);
     recovery_info.ss = ssc->snapset;
-    auto subsets = commit_clone_overlap_plan(
+    auto committed = commit_clone_overlap_plan(
       crimson::osd::calc_clone_subsets(
-        ssc->snapset, soid, local_missing, pg.get_info().last_backfill),
-      clone_lock_manager);
-    crimson::osd::set_subsets(subsets, recovery_info);
+        ssc->snapset, soid, local_missing, pg.get_info().last_backfill));
+    crimson::osd::set_subsets(committed.subsets, recovery_info);
+    clone_locks = std::move(committed.clone_locks);
     DEBUGDPP("pulling {}", pg, recovery_info);
     ceph_assert(ssc->snapset.clone_size.count(soid.snap));
     recovery_info.size = ssc->snapset.clone_size[soid.snap];
@@ -564,7 +565,7 @@ ObjectRecoveryInfo ReplicatedRecoveryBackend::set_recovery_info(
   recovery_info.object_exist =
     missing_iter->second.clean_regions.object_is_exist();
   recovery_info.soid = soid;
-  return recovery_info;
+  return {std::move(recovery_info), std::move(clone_locks)};
 }
 
 RecoveryBackend::interruptible_future<PushOp>
@@ -837,7 +838,7 @@ ReplicatedRecoveryBackend::handle_pull(Ref<MOSDPGPull> m)
       [FNAME, this, from](auto& pull_op) {
       const hobject_t& soid = pull_op.soid;
       DEBUGDPP("{}", pg, soid);
-      return backend->stat(coll, ghobject_t(soid)).then_interruptible(
+      return backend->stat(coll, ghobject_t(soid)).safe_then_interruptible(
         [this, &pull_op](auto st) {
         ObjectRecoveryInfo &recovery_info = pull_op.recovery_info;
         ObjectRecoveryProgress &progress = pull_op.recovery_progress;
@@ -854,12 +855,31 @@ ReplicatedRecoveryBackend::handle_pull(Ref<MOSDPGPull> m)
           assert(recovery_info.clone_subset.empty());
         }
         return build_push_op(recovery_info, progress, 0);
-      }).then_interruptible([this, from](auto push_op) {
+      }).handle_error_interruptible(
+        crimson::ct_error::all_same_way(
+          [FNAME, this, from, &pull_op](const std::error_code& e) {
+          // The object may legitimately have gone away locally since the peer
+          // decided to pull it (e.g. concurrent removal).  Classic
+          // ReplicatedBackend::handle_pull() logs and answers with a blank
+          // push op; asserting here would take the whole OSD down.
+          ERRORDPP("{} tried to pull {} but stat failed: {}",
+                   pg, from, pull_op.soid, e.message());
+          pg.get_clog_error() << pg.get_pgid() << " " << from
+                              << " tried to pull " << pull_op.soid
+                              << " but got " << e.message();
+          PushOp push_op;
+          push_op.soid = pull_op.soid;
+          push_op.version = eversion_t();
+          push_op.recovery_info.version = eversion_t();
+          return interruptor::make_ready_future<PushOp>(std::move(push_op));
+        })
+      ).then_interruptible([this, from](auto push_op) {
         auto msg = crimson::make_message<MOSDPGPush>();
         msg->from = pg.get_pg_whoami();
         msg->pgid = pg.get_pgid();
         msg->map_epoch = pg.get_osdmap_epoch();
         msg->min_epoch = pg.get_last_peering_reset();
+        msg->is_repair = pg.get_peering_state().is_repair();
         msg->set_priority(pg.get_recovery_op_priority());
         msg->pushes.push_back(std::move(push_op));
         return shard_services.send_to_osd(from.osd, std::move(msg),
@@ -908,15 +928,14 @@ ReplicatedRecoveryBackend::_handle_pull_response(
 
     if (pull_info.recovery_info.soid.snap &&
 	pull_info.recovery_info.soid.snap < CEPH_NOSNAP) {
-      recalc_subsets(pull_info.recovery_info,
-		     ssc,
-		     pull_info.clone_lock_manager);
+      recalc_subsets(pull_info, ssc);
     }
 
     pull_info.obc = recovery_waiter.obc =
       pg.obc_loader.create_cached_obc_from_push_data(
 	pull_info.recovery_info.oi,
-	ssc);
+	ssc,
+	push_op.attrset);
   };
 
   const bool first = pull_info.recovery_progress.first;
@@ -950,19 +969,25 @@ ReplicatedRecoveryBackend::_handle_pull_response(
 
   if (complete) {
     pull_info.stat.num_objects_recovered++;
-    pull_info.clone_lock_manager.release_locks();
+    // release now: the recovering entry outlives pull completion
+    // while other shards are still being pushed to
+    pull_info.clone_locks.clear();
     auto manager = pg.obc_loader.get_obc_manager(
       recovery_waiter.obc);
     manager.lock_excl_sync(); /* cannot already be locked */
     co_await pg.get_recovery_handler()->on_local_recover(
       push_op.soid, get_recovering(push_op.soid).pull_info->recovery_info,
-      false, t
+      false, t,
+      pg.get_peering_state().is_repair()
     );
     DEBUGDPP("submitting transaction, complete", pg);
     co_await interruptor::make_interruptible(
       crimson::os::with_store_do_transaction(
         shard_services.get_store(pg.get_store_index()),
         coll, std::move(t)));
+    // Only now is the pulled object actually durable in the local object
+    // store; let a waiting scrub chunk scan on this shard proceed against it.
+    pg.scrubber.on_log_update(pull_info.recovery_info.version);
   } else {
     response->soid = push_op.soid;
     response->recovery_info = pull_info.recovery_info;
@@ -978,26 +1003,26 @@ ReplicatedRecoveryBackend::_handle_pull_response(
 }
 
 void ReplicatedRecoveryBackend::recalc_subsets(
-    ObjectRecoveryInfo& recovery_info,
-    crimson::osd::SnapSetContextRef ssc,
-    RecoveryCloneLockManager& clone_lock_manager)
+    pull_info_t& pull_info,
+    crimson::osd::SnapSetContextRef ssc)
 {
   assert(ssc);
-  clone_lock_manager.release_locks();
-  auto subsets = commit_clone_overlap_plan(
+  // commit before assigning: the new locks are taken while the old
+  // ones are still held, so no writer can slip in between
+  auto committed = commit_clone_overlap_plan(
     crimson::osd::calc_clone_subsets(
-      ssc->snapset, recovery_info.soid, pg.get_local_missing(),
-      pg.get_info().last_backfill),
-    clone_lock_manager);
-  crimson::osd::set_subsets(subsets, recovery_info);
+      ssc->snapset, pull_info.recovery_info.soid, pg.get_local_missing(),
+      pg.get_info().last_backfill));
+  crimson::osd::set_subsets(committed.subsets, pull_info.recovery_info);
+  pull_info.clone_locks = std::move(committed.clone_locks);
 }
 
-subsets_t ReplicatedRecoveryBackend::commit_clone_overlap_plan(
-  clone_overlap_plan_t plan,
-  RecoveryCloneLockManager& clone_lock_manager)
+ReplicatedRecoveryBackend::clone_overlap_commit_t
+ReplicatedRecoveryBackend::commit_clone_overlap_plan(clone_overlap_plan_t plan)
 {
   LOG_PREFIX(ReplicatedRecoveryBackend::commit_clone_overlap_plan);
   subsets_t subsets;
+  std::vector<ObjectContextLoader::Manager> clone_locks;
   subsets.data_subset = std::move(plan.data_subset);
   interval_set<uint64_t> cloning;
 
@@ -1009,13 +1034,16 @@ subsets_t ReplicatedRecoveryBackend::commit_clone_overlap_plan(
         DEBUGDPP("skip candidate {}, now missing", pg, c.clone);
         continue;
       }
-      if (!clone_lock_manager.try_lock_for_read(c.clone, pg.obc_registry)) {
+      auto lock = pg.obc_loader.try_lock_cached_obc_for_read(c.clone);
+      if (!lock) {
         DEBUGDPP("skip candidate {}, cannot lock for read", pg, c.clone);
         continue;
       }
       DEBUGDPP("locked candidate {} overlap {}", pg, c.clone, c.overlap);
-      subsets.clone_subsets[c.clone] = c.overlap;
+      auto [it, inserted] = subsets.clone_subsets.emplace(c.clone, c.overlap);
+      ceph_assert(inserted);
       cloning.union_of(c.overlap);
+      clone_locks.push_back(std::move(*lock));
       return;
     }
   };
@@ -1028,7 +1056,7 @@ subsets_t ReplicatedRecoveryBackend::commit_clone_overlap_plan(
       crimson::common::local_conf().get_val<uint64_t>(
         "osd_recover_clone_overlap_limit")) {
     DEBUGDPP("skipping clone, too many holes", pg);
-    clone_lock_manager.release_locks();
+    clone_locks.clear();
     subsets.clone_subsets.clear();
     cloning.clear();
   }
@@ -1037,7 +1065,7 @@ subsets_t ReplicatedRecoveryBackend::commit_clone_overlap_plan(
   subsets.data_subset.subtract(cloning);
   DEBUGDPP("data_subset {} clone_subsets {}",
            pg, subsets.data_subset, subsets.clone_subsets);
-  return subsets;
+  return {std::move(subsets), std::move(clone_locks)};
 }
 
 RecoveryBackend::interruptible_future<>
@@ -1048,12 +1076,19 @@ ReplicatedRecoveryBackend::handle_pull_response(
   PushOp& push_op = m->pushes[0]; //TODO: only one push per message for now.
   if (push_op.version == eversion_t()) {
     // replica doesn't have it!
+    ERRORDPP("{} does not have {}, failing the pull", pg, m->from, push_op.soid);
+    auto &recovery_waiter = get_recovering(push_op.soid);
     pg.get_recovery_handler()->on_failed_recover({ m->from }, push_op.soid,
-	get_recovering(push_op.soid).pull_info->recovery_info.version);
-    throw std::runtime_error(
-      fmt::format(
-	"Error on pushing side {} when pulling obj {}",
-	m->from, push_op.soid));
+	recovery_waiter.pull_info->recovery_info.version);
+    // on_failed_recover() only marks the object missing on the sending peer;
+    // it does not resolve the 'pulled' promise that maybe_pull_missing_obj()
+    // is parked on.  Fail that wait explicitly, or the puller - and every
+    // client op blocked behind it - hangs until the next peering interval.
+    // repeat_pull() completes it with eagain so recovery retries, and since
+    // the peer has just been marked missing the retry picks another shard.
+    // Classic does the same via _failed_pull() -> on_failed_pull()+clear_pull().
+    recovery_waiter.repeat_pull();
+    co_return;
   }
 
   DEBUGDPP("{}", pg, *m);
@@ -1115,7 +1150,8 @@ ReplicatedRecoveryBackend::handle_push(
     replica_push_targets[push_op.recovery_info.soid] =
       pg.obc_loader.create_cached_obc_from_push_data(
 	oi,
-	ssc);
+	ssc,
+	push_op.attrset);
   }
 
   co_await submit_push_data(
@@ -1138,7 +1174,7 @@ ReplicatedRecoveryBackend::handle_push(
 
     co_await pg.get_recovery_handler()->on_local_recover(
       push_op.recovery_info.soid, push_op.recovery_info,
-      false, t);
+      false, t, m->is_repair);
 
     co_await interruptor::make_interruptible(
       crimson::os::with_store_do_transaction(
@@ -1146,6 +1182,9 @@ ReplicatedRecoveryBackend::handle_push(
         coll, std::move(t)));
     replica_push_targets.erase(ptiter);
 
+    // Only now is the pushed object actually durable in the local object
+    // store; let a waiting scrub chunk scan on this shard proceed against it.
+    pg.scrubber.on_log_update(push_op.recovery_info.version);
     pg.get_recovery_handler()->_committed_pushed_object(
       epoch_frozen, pg.get_info().last_complete);
   } else {
@@ -1194,7 +1233,9 @@ ReplicatedRecoveryBackend::_handle_push_reply(
       }).handle_exception_interruptible(
         [recovering_iter, &push_info, peer] (auto e) {
         push_info.recovery_progress.error = true;
-        push_info.clone_lock_manager.release_locks();
+        // release this shard's locks now; the entry stays until the
+        // remaining shards finish
+        push_info.clone_locks.clear();
         recovering_iter->second->set_push_failed(peer, e);
         return seastar::make_ready_future<std::optional<PushOp>>();
       });
@@ -1204,7 +1245,7 @@ ReplicatedRecoveryBackend::_handle_push_reply(
                                                  soid,
                                                  push_info.recovery_info);
     }
-    push_info.clone_lock_manager.release_locks();
+    push_info.clone_locks.clear();
     recovering_iter->second->set_pushed(peer);
     return seastar::make_ready_future<std::optional<PushOp>>();
   }
@@ -1227,6 +1268,7 @@ ReplicatedRecoveryBackend::handle_push_reply(
       msg->pgid = pg.get_pgid();
       msg->map_epoch = pg.get_osdmap_epoch();
       msg->min_epoch = pg.get_last_peering_reset();
+      msg->is_repair = pg.get_peering_state().is_repair();
       msg->set_priority(pg.get_recovery_op_priority());
       msg->pushes.push_back(std::move(*push_op));
       return shard_services.send_to_osd(from.osd,
@@ -1337,7 +1379,13 @@ ReplicatedRecoveryBackend::prep_push_target(
   // clone overlap content in local object if using a new object
   auto st = co_await interruptor::make_interruptible(
     crimson::os::with_store<&crimson::os::FuturizedStore::Shard::stat>(
-      store, coll, ghobject_t(recovery_info.soid), 0));
+      store, coll, ghobject_t(recovery_info.soid), 0).handle_error(
+      // Deliberately fatal, as in classic ReplicatedBackend (ceph_assert(r == 0)
+      // under "if (recovery_info.object_exist)"): st.st_size selects the byte
+      // ranges that the push did *not* carry and that must be cloned from the
+      // local copy.  Substituting a zero size would silently skip those
+      // clone_range() calls and complete the recovery with a holed object.
+      crimson::ct_error::assert_all("stat failed during recovery clone")));
 
   // TODO: pg num bytes counting
   uint64_t local_size = std::min(recovery_info.size, (uint64_t)st.st_size);

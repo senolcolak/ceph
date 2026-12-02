@@ -1,6 +1,7 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab ft=cpp
 
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -31,6 +32,223 @@ using namespace std;
 namespace rgw {
 namespace auth {
 namespace keystone {
+
+namespace detail {
+
+std::string encode_access_rule_path(const std::string_view path)
+{
+  // WebOb Request.path quotes UTF-8 with PATH_SAFE, preserving separators.
+  constexpr std::string_view safe = "/~!$&'()*+,;=:@-._";
+  constexpr std::string_view hex = "0123456789ABCDEF";
+  std::string encoded;
+  encoded.reserve(path.size());
+  for (const unsigned char c : path) {
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+        (c >= '0' && c <= '9') || safe.find(c) != safe.npos) {
+      encoded.push_back(c);
+    } else {
+      encoded.push_back('%');
+      encoded.push_back(hex[c >> 4]);
+      encoded.push_back(hex[c & 0xf]);
+    }
+  }
+  return encoded;
+}
+
+/* Match a request path against an access-rule path pattern. Behaviour
+ * matches keystonemiddleware's _path_matches reference matcher:
+ *
+ *   *       compiles to '[^/]+'   (one segment; non-empty, no '/')
+ *   **      compiles to '.*'      (zero or more arbitrary chars)
+ *   {tag}   compiles to '[^/]+'   (same as '*')
+ *   <other> literal               ('/' is never elided)
+ *
+ * Anchored at both ends. Callers must pass canonical URL-encoded paths.
+ * Declared in the header for unit testing. */
+bool
+path_matches_pattern(const std::string_view pattern, const std::string_view path)
+{
+  size_t pi = 0;
+  size_t si = 0;
+
+  /* Backtrack for the most recent '**'; extends by one path char. */
+  size_t dstar_pi = std::string::npos;
+  size_t dstar_si = 0;
+
+  /* Backtrack for the most recent '*' or '{tag}'; extends by one
+   * non-slash char. */
+  size_t star_pi = std::string::npos;
+  size_t star_si = 0;
+
+  while (si < path.size()) {
+    if (pi + 1 < pattern.size() && pattern[pi] == '*' &&
+        pattern[pi + 1] == '*') {
+      dstar_pi = pi + 2;
+      dstar_si = si;
+      pi = dstar_pi;
+      star_pi = std::string::npos;
+      continue;
+    }
+
+    if (pi < pattern.size() && pattern[pi] == '{') {
+      const size_t close = pattern.find('}', pi);
+      if (close == std::string::npos) {
+        return false;
+      }
+      if (path[si] == '/') {
+        goto backtrack;
+      }
+      pi = close + 1;
+      si++;
+      star_pi = pi;
+      star_si = si;
+      continue;
+    }
+
+    if (pi < pattern.size() && pattern[pi] == '*') {
+      if (path[si] == '/') {
+        goto backtrack;
+      }
+      pi++;
+      si++;
+      star_pi = pi;
+      star_si = si;
+      continue;
+    }
+
+    if (pi < pattern.size() && pattern[pi] == path[si]) {
+      pi++;
+      si++;
+      continue;
+    }
+
+  backtrack:
+    /* Try '*' before '**': falling back to '**' invalidates any '*'
+     * that came after it. */
+    if (star_pi != std::string::npos && path[star_si] != '/') {
+      pi = star_pi;
+      si = ++star_si;
+      continue;
+    }
+    if (dstar_pi != std::string::npos) {
+      pi = dstar_pi;
+      si = ++dstar_si;
+      star_pi = std::string::npos;
+      continue;
+    }
+    return false;
+  }
+
+  /* Path exhausted: only trailing '**' tokens match the empty remainder. */
+  while (pi + 1 < pattern.size() && pattern[pi] == '*' &&
+         pattern[pi + 1] == '*') {
+    pi += 2;
+  }
+  return pi == pattern.size();
+}
+
+bool
+service_type_matches(
+    const std::span<const std::string> accepted_service_types,
+    const std::span<const rgw::keystone::TokenEnvelope::CatalogService> catalog,
+    const std::string_view service_type)
+{
+  const bool accepted = std::any_of(
+      accepted_service_types.begin(), accepted_service_types.end(),
+      [service_type](const std::string& candidate) {
+        return candidate == service_type;
+      });
+  return accepted && std::any_of(
+      catalog.begin(), catalog.end(),
+      [service_type](const auto& service) {
+        return service.type == service_type;
+      });
+}
+
+} // namespace detail
+
+bool
+detail::check_access_rules(
+    const DoutPrefixProvider* dpp,
+    std::span<const rgw::keystone::TokenEnvelope::ApplicationCredential::AccessRule> rules,
+    const std::span<const std::string> accepted_service_types,
+    const std::span<const rgw::keystone::TokenEnvelope::CatalogService> catalog,
+    const std::string_view method,
+    const std::string_view path)
+{
+  for (const auto& rule : rules) {
+    if (!detail::service_type_matches(accepted_service_types, catalog,
+                                      rule.service)) {
+      continue;
+    }
+    if (rule.method != method) {
+      continue;
+    }
+    if (detail::path_matches_pattern(rule.path, path)) {
+      ldpp_dout(dpp, 10) << "keystone access rule matched: service="
+                         << rule.service << " method=" << rule.method
+                         << " path=" << rule.path << dendl;
+      return true;
+    }
+  }
+  ldpp_dout(dpp, 10) << "keystone access rule denied: no rule matched method="
+                     << method << " path=" << path
+                     << " (rules=" << rules.size() << ")" << dendl;
+  return false;
+}
+
+/* Mirrors keystonemiddleware's validate_allowed_request: absent access_rules
+ * permits; an accepted catalog service is required; a valid service token
+ * bypasses method/path matching; otherwise an empty or unmatched list denies. */
+bool
+detail::enforce_access_rules(
+    const DoutPrefixProvider* dpp,
+    const rgw::keystone::TokenEnvelope& t,
+    const std::span<const std::string> accepted_service_types,
+    const bool service_request,
+    const std::string_view method,
+    const std::string_view decoded_path)
+{
+  if (!t.has_access_rules_field()) {
+    return true;
+  }
+  const auto catalog = t.get_catalog();
+  const bool catalog_has_accepted_service = std::any_of(
+      accepted_service_types.begin(), accepted_service_types.end(),
+      [catalog](const std::string& service_type) {
+        return std::any_of(catalog.begin(), catalog.end(),
+                           [&service_type](const auto& service) {
+                             return service.type == service_type;
+                           });
+      });
+  if (!catalog_has_accepted_service) {
+    ldpp_dout(dpp, 5) << "denying request: no accepted service type is "
+                         "present in the token catalog" << dendl;
+    return false;
+  }
+  if (service_request) {
+    ldpp_dout(dpp, 10) << "skipping access-rule method/path matching: "
+                          "valid service token present" << dendl;
+    return true;
+  }
+  const auto rules = t.get_access_rules();
+  if (rules.empty()) {
+    ldpp_dout(dpp, 5) << "denying request: empty access_rules whitelist"
+                      << dendl;
+    return false;
+  }
+  // req_info removed the query before decoding. Quote the selected resource
+  // back to WebOb Request.path form; decoded '?' and '%' belong to its name.
+  const auto path = detail::encode_access_rule_path(decoded_path);
+  if (detail::check_access_rules(dpp, rules, accepted_service_types, catalog,
+                                 method, path)) {
+    return true;
+  }
+  ldpp_dout(dpp, 5) << "denying request: application credential access "
+                       "rules do not permit method=" << method
+                    << " path=" << path << dendl;
+  return false;
+}
 
 bool
 TokenEngine::is_applicable(const std::string& token) const noexcept
@@ -70,6 +288,9 @@ admin_token_retry:
   }
 
   validate.append_header("X-Subject-Token", token);
+  if (cct->_conf->rgw_keystone_verify_access_rules) {
+    validate.append_header("OpenStack-Identity-Access-Rules", "1.0");
+  }
 
   std::string admin_token;
   bool admin_token_cached = false;
@@ -150,10 +371,15 @@ TokenEngine::get_creds_info(const TokenEngine::token_envelope_t& token
   acct_privilege_t level = acct_privilege_t::IS_PLAIN_ACCT;
   for (const auto& role : token.roles) {
     role_names.push_back(role.name);
-    if (role.is_admin && !role.is_reader) {
+    if (role.is_admin && !role.is_system_reader) {
       level = acct_privilege_t::IS_ADMIN_ACCT;
     }
   }
+
+  /* Role-tier cap: read-only when every granting role is a
+   * project_reader, no implicit permissions at all when every granting
+   * role is implicit_deny, full control otherwise. */
+  const uint32_t perm_mask = token.effective_perm_mask();
 
   /* Build keystone scope info if ops logging is enabled */
   auto keystone_scope = rgw::keystone::build_scope_info(cct, token);
@@ -163,9 +389,9 @@ TokenEngine::get_creds_info(const TokenEngine::token_envelope_t& token
     rgw_user(token.get_project_id()),
     /* User's display name (aka real name). */
     token.get_project_name(),
-    /* Keystone doesn't support RGW's subuser concept, so we cannot cut down
-     * the access rights through the perm_mask. At least at this layer. */
-    RGW_PERM_FULL_CONTROL,
+    /* Keystone doesn't support RGW's subuser concept, so perm_mask is FULL_CONTROL for
+     * regular users. The project_reader cap above is the sole exception. */
+    perm_mask,
     level,
     rgw::auth::RemoteApplier::AuthInfo::NO_ACCESS_KEY,
     rgw::auth::RemoteApplier::AuthInfo::NO_SUBUSER,
@@ -219,7 +445,7 @@ TokenEngine::get_acl_strategy(const TokenEngine::token_envelope_t& token) const
     }
 
     for (const auto& r : token_roles) {
-      if (r.is_reader) {
+      if (r.is_system_reader) {
         if (r.is_admin) {    /* system scope reader persona */
           /*
            * Because system reader defeats permissions,
@@ -250,15 +476,20 @@ TokenEngine::authenticate(const DoutPrefixProvider* dpp,
     explicit RolesCacher(CephContext* const cct) {
       get_str_vec(cct->_conf->rgw_keystone_accepted_roles, plain);
       get_str_vec(cct->_conf->rgw_keystone_accepted_admin_roles, admin);
-      get_str_vec(cct->_conf->rgw_keystone_accepted_reader_roles, reader);
+      get_str_vec(cct->_conf->rgw_keystone_accepted_reader_roles, system_reader);
+      get_str_vec(cct->_conf->rgw_keystone_accepted_project_reader_roles, project_reader);
+      get_str_vec(cct->_conf->rgw_keystone_implicit_deny_roles, implicit_deny);
 
-      /* Let's suppose that having an admin role implies also a regular one. */
       plain.insert(std::end(plain), std::begin(admin), std::end(admin));
+      plain.insert(std::end(plain), std::begin(project_reader), std::end(project_reader));
+      plain.insert(std::end(plain), std::begin(implicit_deny), std::end(implicit_deny));
     }
 
     std::vector<std::string> plain;
     std::vector<std::string> admin;
-    std::vector<std::string> reader;
+    std::vector<std::string> system_reader;
+    std::vector<std::string> project_reader;
+    std::vector<std::string> implicit_deny;
   } roles(cct);
 
   static const struct ServiceTokenRolesCacher {
@@ -268,6 +499,9 @@ TokenEngine::authenticate(const DoutPrefixProvider* dpp,
 
     std::vector<std::string> plain;
   } service_token_roles(cct);
+
+  static const auto access_rule_service_types = get_str_vec(
+      cct->_conf->rgw_keystone_accepted_service_types);
 
   if (! is_applicable(token)) {
     return result_t::deny();
@@ -280,20 +514,10 @@ TokenEngine::authenticate(const DoutPrefixProvider* dpp,
   const auto& token_id = rgw_get_token_id(token);
   ldpp_dout(dpp, 20) << "token_id=" << token_id << dendl;
 
-  /* Check cache first. */
-  t = token_cache.find(token_id);
-  if (t) {
-    ldpp_dout(dpp, 20) << "cached token.project.id=" << t->get_project_id()
-                   << dendl;
-    auto apl = apl_factory->create_apl_remote(cct, s, get_acl_strategy(*t),
-                                              get_creds_info(*t));
-    return result_t::grant(std::move(apl));
-  }
-
-  /* We have a service token and a token so we verify the service
-   * token and if it's invalid the request is invalid. If it's valid
-   * we allow an expired token to be used when doing lookup in Keystone.
-   * We never get to this if the token is in the cache. */
+  /* Validate the service token before the user-token cache lookup. This
+   * mirrors keystonemiddleware (which validates service_token before
+   * user_token) and lets a single `allow_expired` flag gate access-rule
+   * enforcement uniformly on both cache-hit and cache-miss paths. */
   if (g_conf()->rgw_keystone_service_token_enabled && ! service_token.empty()) {
     boost::optional<TokenEngine::token_envelope_t> st;
 
@@ -353,6 +577,22 @@ TokenEngine::authenticate(const DoutPrefixProvider* dpp,
     }
   }
 
+  /* Check user-token cache. */
+  t = token_cache.find(token_id);
+  if (t) {
+    ldpp_dout(dpp, 20) << "cached token.project.id=" << t->get_project_id()
+                   << dendl;
+    if (cct->_conf->rgw_keystone_verify_access_rules &&
+        !detail::enforce_access_rules(dpp, *t, access_rule_service_types,
+                                      allow_expired, s->info.method,
+                                      s->relative_uri)) {
+      return result_t::deny(-EPERM);
+    }
+    auto apl = apl_factory->create_apl_remote(cct, s, get_acl_strategy(*t),
+                                              get_creds_info(*t));
+    return result_t::grant(std::move(apl));
+  }
+
   /* Token not in cache. Go to the Keystone for validation. This happens even
    * for the legacy PKI/PKIz token types. That's it, after the PKI/PKIz
    * RadosGW-side validation has been removed, we always ask Keystone. */
@@ -360,7 +600,8 @@ TokenEngine::authenticate(const DoutPrefixProvider* dpp,
   if (! t) {
     return result_t::deny(-EACCES);
   }
-  t->update_roles(roles.admin, roles.reader);
+  t->update_roles(roles.plain, roles.admin, roles.system_reader,
+                  roles.project_reader, roles.implicit_deny);
 
   /* Verify expiration. */
   if (t->expired()) {
@@ -377,35 +618,42 @@ TokenEngine::authenticate(const DoutPrefixProvider* dpp,
     }
   }
 
-  /* Check for necessary roles. */
-  for (const auto& role : roles.plain) {
-    if (t->has_role(role) == true) {
-      /* If this token was an allowed expired token because we got a
-       * service token we need to update the expiration before we cache it. */
-      if (allow_expired) {
-        time_t now = ceph_clock_now().sec();
-        time_t new_expires = now + g_conf()->rgw_keystone_expired_token_cache_expiration;
-        ldpp_dout(dpp, 20) << "updating expiration of allowed expired token"
-                           << " from old " << t->get_expires() << " to now " << now << " + "
-                           << g_conf()->rgw_keystone_expired_token_cache_expiration
-                           << " secs = "
-                           << new_expires << dendl;
-        t->set_expires(new_expires);
-      }
-      ldpp_dout(dpp, 0) << "validated token: " << t->get_project_name()
-                    << ":" << t->get_user_name()
-                    << " expires: " << t->get_expires() << dendl;
-      token_cache.add(token_id, *t);
-      auto apl = apl_factory->create_apl_remote(cct, s, get_acl_strategy(*t),
-                                                get_creds_info(*t));
-      return result_t::grant(std::move(apl));
-    }
+
+  /**
+   * Reject a token that holds no accepted role. Admission was computed in
+   * update_roles().
+   */
+  if(!t->admitted()) {
+    ldpp_dout(dpp, 0) << "user does not hold a matching role; required roles: "
+                 << g_conf()->rgw_keystone_accepted_roles << dendl;
+    return result_t::deny(-EPERM);
   }
 
-  ldpp_dout(dpp, 0) << "user does not hold a matching role; required roles: "
-                << g_conf()->rgw_keystone_accepted_roles << dendl;
-
-  return result_t::deny(-EPERM);
+  /* If this token was an allowed expired token because we got a
+    * service token we need to update the expiration before we cache it. */
+  if (allow_expired) {
+    time_t now = ceph_clock_now().sec();
+    time_t new_expires = now + g_conf()->rgw_keystone_expired_token_cache_expiration;
+    ldpp_dout(dpp, 20) << "updating expiration of allowed expired token"
+                        << " from old " << t->get_expires() << " to now " << now << " + "
+                        << g_conf()->rgw_keystone_expired_token_cache_expiration
+                        << " secs = "
+                        << new_expires << dendl;
+    t->set_expires(new_expires);
+  }
+  ldpp_dout(dpp, 0) << "validated token: " << t->get_project_name()
+            << ":" << t->get_user_name()
+            << " expires: " << t->get_expires() << dendl;
+  if (cct->_conf->rgw_keystone_verify_access_rules &&
+      !detail::enforce_access_rules(dpp, *t, access_rule_service_types,
+                                    allow_expired, s->info.method,
+                                    s->relative_uri)) {
+    return result_t::deny(-EPERM);
+  }
+  token_cache.add(token_id, *t);
+  auto apl = apl_factory->create_apl_remote(cct, s, get_acl_strategy(*t),
+                                                get_creds_info(*t));
+  return result_t::grant(std::move(apl));
 }
 
 
@@ -652,21 +900,26 @@ EC2Engine::get_acl_strategy(const EC2Engine::token_envelope_t&) const
 
 EC2Engine::auth_info_t
 EC2Engine::get_creds_info(const EC2Engine::token_envelope_t& token,
-                          const std::vector<std::string>& admin_roles,
                           const std::string& access_key_id
                          ) const noexcept
 {
   using acct_privilege_t = \
     rgw::auth::RemoteApplier::AuthInfo::acct_privilege_t;
 
-  /* Check whether the user has an admin status. */
+  /* Check whether the user has an admin status. is_admin is set by
+   * update_roles() from the accepted-admin-roles list. */
   acct_privilege_t level = acct_privilege_t::IS_PLAIN_ACCT;
-  for (const auto& admin_role : admin_roles) {
-    if (token.has_role(admin_role)) {
+  for (const auto& role : token.roles) {
+    if (role.is_admin) {
       level = acct_privilege_t::IS_ADMIN_ACCT;
       break;
     }
   }
+
+  /* Role-tier cap: read-only when every granting role is a
+   * project_reader, no implicit permissions at all when every granting
+   * role is implicit_deny, full control otherwise. */
+  const uint32_t perm_mask = token.effective_perm_mask();
 
   /* Build keystone scope info if ops logging is enabled */
   auto keystone_scope = rgw::keystone::build_scope_info(cct, token);
@@ -681,9 +934,9 @@ EC2Engine::get_creds_info(const EC2Engine::token_envelope_t& token,
     rgw_user(token.get_project_id()),
     /* User's display name (aka real name). */
     token.get_project_name(),
-    /* Keystone doesn't support RGW's subuser concept, so we cannot cut down
-     * the access rights through the perm_mask. At least at this layer. */
-    RGW_PERM_FULL_CONTROL,
+    /* Keystone doesn't support RGW's subuser concept,perm_mask is FULL_CONTROL for
+     * regular users. The project_reader cap above is the sole exception. */
+    perm_mask,
     level,
     access_key_id,
     rgw::auth::RemoteApplier::AuthInfo::NO_SUBUSER,
@@ -712,13 +965,25 @@ rgw::auth::Engine::result_t EC2Engine::authenticate(
     explicit RolesCacher(CephContext* const cct) {
       get_str_vec(cct->_conf->rgw_keystone_accepted_roles, plain);
       get_str_vec(cct->_conf->rgw_keystone_accepted_admin_roles, admin);
+      get_str_vec(cct->_conf->rgw_keystone_accepted_reader_roles, system_reader);
+      get_str_vec(cct->_conf->rgw_keystone_accepted_project_reader_roles, project_reader);
+      get_str_vec(cct->_conf->rgw_keystone_implicit_deny_roles, implicit_deny);
 
-      /* Let's suppose that having an admin role implies also a regular one. */
+      /* Admit the project-reader and implicit-deny tiers on their own, the
+       * same way an admin role is admitted. A user whose only role is one of
+       * these is still accepted, and its role flag caps what it may do.
+       * system_reader is not merged here: it grants cross-cluster read and
+       * also needs an admin role. */
       plain.insert(std::end(plain), std::begin(admin), std::end(admin));
+      plain.insert(std::end(plain), std::begin(project_reader), std::end(project_reader));
+      plain.insert(std::end(plain), std::begin(implicit_deny), std::end(implicit_deny));
     }
 
     std::vector<std::string> plain;
     std::vector<std::string> admin;
+    std::vector<std::string> system_reader;
+    std::vector<std::string> project_reader;
+    std::vector<std::string> implicit_deny;
   } accepted_roles(cct);
 
   /* When we handle a HTTP OPTIONS call we must ignore the signature */
@@ -745,30 +1010,29 @@ rgw::auth::Engine::result_t EC2Engine::authenticate(
     return result_t::deny();
   }
 
-  /* check if we have a valid role */
-  bool found = false;
-  for (const auto& role : accepted_roles.plain) {
-    if (t->has_role(role) == true) {
-      found = true;
-      break;
-    }
-  }
+  /* Classify roles first, then admit on the result rather than rescanning
+   * the config lists. */
+  t->update_roles(accepted_roles.plain,
+                  accepted_roles.admin,
+                  accepted_roles.system_reader,
+                  accepted_roles.project_reader,
+                  accepted_roles.implicit_deny);
 
-  if (! found) {
+  if (! t->admitted()) {
     ldpp_dout(dpp, 5) << "s3 keystone: user does not hold a matching role;"
                      " required roles: "
                   << cct->_conf->rgw_keystone_accepted_roles << dendl;
     return result_t::deny();
-  } else {
-    /* everything seems fine, continue with this user */
-    ldpp_dout(dpp, 5) << "s3 keystone: validated token: " << t->get_project_name()
-                  << ":" << t->get_user_name()
-                  << " expires: " << t->get_expires() << dendl;
-
-    auto apl = apl_factory->create_apl_remote(cct, s, get_acl_strategy(*t),
-                                              get_creds_info(*t, accepted_roles.admin, std::string(access_key_id)));
-    return result_t::grant(std::move(apl), completer_factory(secret_key));
   }
+
+  /* everything seems fine, continue with this user */
+  ldpp_dout(dpp, 5) << "s3 keystone: validated token: " << t->get_project_name()
+                << ":" << t->get_user_name()
+                << " expires: " << t->get_expires() << dendl;
+
+  auto apl = apl_factory->create_apl_remote(cct, s, get_acl_strategy(*t),
+                                            get_creds_info(*t, std::string(access_key_id)));
+  return result_t::grant(std::move(apl), completer_factory(secret_key));
 }
 
 bool SecretCache::find(const std::string& token_id,

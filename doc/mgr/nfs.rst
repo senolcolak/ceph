@@ -34,7 +34,8 @@ Create NFS-Ganesha Cluster
    ceph nfs cluster create <cluster_id> [<placement>] [--ingress] [--virtual_ip <value>] \
           [--ingress-mode {default|keepalive-only|haproxy-standard|haproxy-protocol}] \
           [--ingress-placement <placement>] [--port <int>] \
-          [--enable-rdma] [--rdma_port <int>] [--enable-nfsv3] [-i <spec_file>]
+          [--enable-rdma] [--rdma_port <int>] [--enable-nfsv3] [--networks <value>...] \
+          [-i <spec_file>]
 
 This creates a common recovery pool for all NFS-Ganesha daemons, a new user based on
 ``cluster_id``, and a common NFS-Ganesha config RADOS object.
@@ -68,6 +69,9 @@ NFS can be deployed on a port other than 2049 (the default) with ``--port <port>
 
 By default, only NFSv4 protocol is enabled. To enable both NFSv3 and NFSv4 protocols,
 add the ``--enable-nfsv3`` flag.
+
+To bind NFS daemons to specific networks, use ``--networks <value>...`` with one or
+more CIDR network subnets (e.g., ``--networks 10.0.0.0/24``).
 
 To deploy NFS with a high-availability front-end (virtual IP and load balancer), add the
 ``--ingress`` flag and specify a virtual IP address. This will deploy a combination
@@ -196,6 +200,43 @@ orchestration, these commands check service status:
    ceph orch ls --service_name=ingress.nfs.<cluster_id>
 
 
+Rotate NFS Cluster Keys
+-----------------------
+
+.. prompt:: bash #
+
+   ceph nfs cluster rotate-key <cluster_id> [--all-daemon-and-export-keys] [--auth-entities <entity>...] [--key-type <type>]
+
+Rotate auth keys belonging to an NFS cluster. ``<cluster_id>`` is required.
+
+Which keys get rotated must be requested explicitly: exactly one of
+``--all-daemon-and-export-keys`` or ``--auth-entities`` has to be given. If
+neither (or both) is given, the command fails without rotating anything.
+
+``--all-daemon-and-export-keys`` rotates every auth entity of the cluster,
+including daemon keyrings (for example ``client.nfs.<cluster_id>`` and
+``client.nfs.<daemon_id>-rgw``) and CephFS export keyrings
+(``client.nfs.<cluster_id>.<fs_name>.<hash>``).
+
+``--auth-entities <entity> [<entity>...]`` rotates only the listed entities.
+The names must match the entity names reported by ``ceph auth ls`` (the
+``client.`` prefix may be omitted) and each entity must belong to the cluster.
+Rotating a subset leaves the cluster with a mix of old and new keys: entities
+that are not listed keep their current key until they are rotated separately.
+
+``--key-type <type>`` is optional and is passed through to ``ceph auth rotate``
+(for example ``aes256k``).
+
+After export keys are rotated, matching CephFS exports are updated with the new
+keyrings. After any daemon keys are rotated, the NFS service is redeployed
+(``ceph orch redeploy nfs.<cluster_id>``).
+
+For example::
+
+   ceph nfs cluster rotate-key cephfs-nfs1 --all-daemon-and-export-keys --key-type aes256k
+   ceph nfs cluster rotate-key cephfs-nfs1 --auth-entities client.nfs.cephfs-nfs1.cephfs.c44692f7 --key-type aes256k
+
+
 Updating an NFS Cluster
 -----------------------
 
@@ -246,6 +287,28 @@ Example use cases include:
              ALL = FULL_DEBUG;
          }
      }
+
+   .. note::
+
+      When deploying NFS with cephadm, a ``LOG`` block ``FACILITY`` that
+      writes to a file **must** use ``/var/log/ceph/`` as the destination
+      directory.  This is the only host directory bind-mounted into the NFS
+      container.  Logs written to any other path will stay inside the
+      container and will not be visible on the host.  For example::
+
+         LOG {
+             FACILITY {
+                 name = logfile;
+                 destination = "/var/log/ceph/ganesha.log";
+                 max_level = FULL_DEBUG;
+                 enable = active;
+             }
+         }
+
+      If ``log_to_file`` is already enabled (see
+      :ref:`cephadm-nfs-file-logging`), do **not** add a ``LOG`` block
+      ``FACILITY`` that also writes to a file — using both mechanisms
+      simultaneously causes every log event to be written twice.
 
 #. Adding custom export block.
 
@@ -1132,9 +1195,10 @@ If the NFS service is running on a non-standard port number:
 Troubleshooting
 ===============
 
-There are two methods for examining NFS-Ganesha logs:
+There are three methods for examining NFS-Ganesha logs:
 
-#. ``cephadm``: List the NFS daemons by running the following command:
+#. **STDERR / journald** (default): List the NFS daemons by running the
+   following command:
 
    .. prompt:: bash #
 
@@ -1147,6 +1211,19 @@ There are two methods for examining NFS-Ganesha logs:
 
       cephadm logs --fsid <fsid> --name nfs.mynfs.0.0.myhost.xkfzal
 
+#. **Log files on the host**: When ``log_to_file`` is enabled
+   (see :ref:`cephadm-nfs-file-logging`), NFS-Ganesha writes logs to a
+   per-daemon file on the host::
+
+      /var/log/ceph/<fsid>/<daemon_name>/ganesha.log
+
+   For example::
+
+      /var/log/ceph/<fsid>/nfs.mynfs.0.0.myhost.xkfzal/ganesha.log
+
+   Enable file logging by setting ``log_to_file: true`` in the NFS service
+   spec (see :ref:`cephadm-nfs-file-logging`).
+
 #. ``rook``:
 
    .. prompt:: bash #
@@ -1155,6 +1232,13 @@ There are two methods for examining NFS-Ganesha logs:
 
 The NFS log level can be adjusted using the ``nfs cluster config set`` command
 (see :ref:`nfs-cluster-set`).
+
+To enable libcephfs client debug logging for CephFS-backed exports, set
+``enable_cephfs_client_log: true`` in the NFS service spec. See
+:ref:`deploy-cephadm-nfs-ganesha` for details. Client logs are written to the
+host directory ``/var/log/ceph/<cluster-fsid>`` (or a custom path set via
+``cephfs_client_log_dir``).
+
 
 .. _nfs-ganesha-config:
 

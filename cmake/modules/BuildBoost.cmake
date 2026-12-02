@@ -88,7 +88,7 @@ function(do_build_boost root_dir version)
 
   if(CMAKE_CXX_COMPILER_ID STREQUAL GNU)
     set(toolset gcc)
-  elseif(CMAKE_CXX_COMPILER_ID STREQUAL Clang)
+  elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     set(toolset clang)
   else()
     message(SEND_ERROR "unknown compiler: ${CMAKE_CXX_COMPILER_ID}")
@@ -139,31 +139,42 @@ function(do_build_boost root_dir version)
     @ONLY)
   list(APPEND b2 --user-config=${user_config})
 
-  list(APPEND b2 toolset=${toolset})
+  list(APPEND boost_features toolset=${toolset})
   if(with_python_version)
-    list(APPEND b2 python=${with_python_version})
+    list(APPEND boost_features python=${with_python_version})
   endif()
   if(CMAKE_SYSTEM_PROCESSOR MATCHES "arm|ARM")
-    list(APPEND b2 abi=aapcs)
-    list(APPEND b2 architecture=arm)
-    list(APPEND b2 binary-format=elf)
+    list(APPEND boost_features abi=aapcs)
+    list(APPEND boost_features architecture=arm)
+    if(APPLE)
+      list(APPEND boost_features binary-format=mach-o)
+    else()
+      list(APPEND boost_features binary-format=elf)
+    endif()
   endif()
   if(WITH_BOOST_VALGRIND)
-    list(APPEND b2 valgrind=on)
+    list(APPEND boost_features valgrind=on)
   endif()
   set(b2_targets stage)
   set(b2_install_targets install)
-  if(WITH_ASAN)
-    list(APPEND b2 context-impl=ucontext)
-    # build the library with the BOOST_USE_ASAN consumers get from Boost::context,
-    # so fiber_activation_record has one layout (else heap-buffer-overflow)
-    list(APPEND b2 define=BOOST_USE_ASAN)
-    # `context-impl` is declared in libs/context/build/Jamfile.v2; the headers/stage
-    # and install targets never load it, so b2 aborts with `unknown feature
+  if(WITH_ASAN OR WITH_TSAN)
+    if(WITH_ASAN)
+      set(sanitizer_define BOOST_USE_ASAN)
+    else()
+      set(sanitizer_define BOOST_USE_TSAN)
+    endif()
+    list(APPEND boost_features context-impl=ucontext define=${sanitizer_define})
+    # `context-impl` is declared in libs/context/build/Jamfile.v2; the stage and
+    # install targets never load it, so b2 aborts with `unknown feature
     # "<context-impl>"`. Name the context project as a target so its Jamfile loads
-    # the feature first.
+    # the feature first. Fixed in Boost 1.88, drop it at that bump:
+    # https://github.com/boostorg/context/commit/12ac945158ae
     list(PREPEND b2_targets libs/context/build)
     list(PREPEND b2_install_targets libs/context/build)
+    # tree-wide instead of per-target propagation that is easy to miss: every
+    # consumer must agree with the library on the backend and on the layout of
+    # fiber_activation_record
+    add_compile_definitions(${sanitizer_define} BOOST_USE_UCONTEXT)
   endif()
   set(build_command
     ${b2} ${b2_targets}
@@ -286,8 +297,7 @@ macro(build_boost version)
       set_target_properties(Boost::${c} PROPERTIES
         INTERFACE_COMPILE_DEFINITIONS "BOOST_USE_VALGRIND")
     endif()
-    # ASan's BOOST_USE_ASAN/BOOST_USE_UCONTEXT are defined tree-wide in the
-    # top-level CMakeLists.txt, not per-target.
+    # BOOST_USE_{ASAN,TSAN,UCONTEXT} are set tree-wide in do_build_boost()
     list(APPEND Boost_LIBRARIES ${Boost_${upper_c}_LIBRARY})
   endforeach()
   foreach(c ${Boost_BUILD_COMPONENTS})
@@ -295,10 +305,21 @@ macro(build_boost version)
       foreach(dep ${Boost_${c}_DEPENDENCIES})
         list(APPEND dependencies Boost::${dep})
       endforeach()
+    endif()
+    if(c STREQUAL "locale")
+      # Boost.Locale calls iconv_open() and friends, which glibc provides but
+      # Darwin keeps in a separate libiconv.  Boost's own generated config
+      # records the dependency; the targets assembled here have to state it
+      # themselves, or the link fails wherever libc does not carry iconv.
+      # Iconv::Iconv is an empty interface when it is built in.
+      find_package(Iconv REQUIRED)
+      list(APPEND dependencies Iconv::Iconv)
+    endif()
+    if(dependencies)
       set_target_properties(Boost::${c} PROPERTIES
         INTERFACE_LINK_LIBRARIES "${dependencies}")
-      unset(dependencies)
     endif()
+    unset(dependencies)
     set(Boost_${c}_FOUND "TRUE")
   endforeach()
 

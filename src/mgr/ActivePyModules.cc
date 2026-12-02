@@ -19,6 +19,7 @@
 
 #include <rocksdb/version.h>
 
+#include "common/debug.h"
 #include "common/errno.h"
 #include "common/perf_counters_key.h"
 #include "crush/CrushWrapper.h"
@@ -167,7 +168,7 @@ PyObject *ActivePyModules::get_metadata_python(
     Py_RETURN_NONE;
   }
   auto l = without_gil([&] {
-    return std::lock_guard(lock);
+    return std::lock_guard(metadata->lock);
   });
   PyFormatter f;
   f.dump_string("hostname", metadata->hostname);
@@ -188,7 +189,7 @@ PyObject *ActivePyModules::get_daemon_status_python(
     Py_RETURN_NONE;
   }
   auto l = without_gil([&] {
-    return std::lock_guard(lock);
+    return std::lock_guard(metadata->lock);
   });
   PyFormatter f;
   for (const auto &[daemon, status] : metadata->service_status) {
@@ -211,14 +212,14 @@ int ActivePyModules::ceph_cache_map_erase(std::string_view what)
   return 0;
 }
 
-PyObject *ActivePyModules::cacheable_get_python(std::string_view what, const bool get_mutable)
+PyObjectRef ActivePyModules::cacheable_get_python(std::string_view what, bool get_mutable)
 {
   const bool use_cache =
     !get_mutable &&
     api_cache.is_enabled() &&
     api_cache.is_cacheable(what);
   if (use_cache) {
-    PyObject* cached = api_cache.get(what);
+    auto cached = api_cache.get(what);
     if (cached) {
       dout(20) << ": api cache hit for " << what << " hit/miss "
                << api_cache.get_hits() << "/" << api_cache.get_misses()
@@ -227,21 +228,18 @@ PyObject *ActivePyModules::cacheable_get_python(std::string_view what, const boo
     }
   }
 
-  PyObject *obj = get_python(what, get_mutable);
+  const auto generation = use_cache ? api_cache.generation(what) : 0;
+
+  auto obj = PyObjectRef::adopt_new_reference(
+    get_python(what, use_cache));
   if (use_cache && obj) {
-    api_cache.insert(what, obj);
+    api_cache.insert_if_generation(what, obj.clone(), generation);
   }
   return obj;
 }
 
-PyObject *ActivePyModules::get_python(std::string_view what, const bool get_mutable)
+PyObject *ActivePyModules::get_python(std::string_view what, bool use_cache)
 {
-  const bool use_cache =
-    !get_mutable &&
-    api_cache.is_enabled() &&
-    api_cache.is_cacheable(what) &&
-    PyGILState_Check();
-
   PyFormatter py_formatter;
   PyFormatterRO py_formatter_ro;
   PyFormatter &f = use_cache ? (PyFormatter&)py_formatter_ro :
@@ -266,7 +264,9 @@ PyObject *ActivePyModules::get_python(std::string_view what, const bool get_muta
     cluster_state.with_osdmap([&](const OSDMap &osd_map){
       no_gil.acquire_gil();
       if (what == "osd_map") {
-        osd_map.dump(&f, g_ceph_context);
+        // without read balance scores, which map every PG of each
+        // replicated pool; the balancer gets them from get_osdmap()
+        osd_map.dump(&f, nullptr, false);
       } else if (what == "osd_map_tree") {
         osd_map.print_tree(&f, nullptr);
       } else if (what == "osd_map_crush") {
@@ -1793,14 +1793,15 @@ void ActivePyModules::unregister_client(std::string_view name, std::string addrs
 
 PyObject* ActivePyModules::get_daemon_health_metrics()
 {
+  PyFormatter f;
   without_gil_t no_gil;
-  return daemon_state.with_daemons_by_server([&no_gil]
+  daemon_state.with_daemons_by_server([&no_gil, &f]
       (const std::map<std::string, DaemonStateCollection> &all) {
-      no_gil.acquire_gil();
-      PyFormatter f;
-      for (const auto &[hostname, daemon_state] : all) {
-        for (const auto &[key, state] : daemon_state) {
-          f.open_array_section(ceph::to_string(key));
+    for (const auto &[hostname, daemon_state] : all) {
+      for (const auto &[key, state] : daemon_state) {
+        std::lock_guard l(state->lock);
+        with_gil(no_gil, [&f, key=ceph::to_string(key), state=state] {
+          f.open_array_section(key.c_str());
           for (const auto &metric : state->daemon_health_metrics) {
             f.open_object_section(metric.get_type_name());
             f.dump_int("value", metric.get_n1());
@@ -1808,10 +1809,11 @@ PyObject* ActivePyModules::get_daemon_health_metrics()
             f.close_section();
           }
           f.close_section();
-        }
+        });
       }
-      return f.get();
+    }
   });
+  return f.get();
 }
 
 void ActivePyModules::check_all_modules_started(Context *modules_start_complete) {

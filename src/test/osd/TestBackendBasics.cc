@@ -38,13 +38,46 @@
  *                       read with EC reconstruction.
  */
 
+#include <atomic>
+
 #include <gtest/gtest.h>
 #include "test/osd/PGBackendTestFixture.h"
 #include "test/osd/TestCommon.h"
 #include "crush/CrushWrapper.h"
 #include "messages/MOSDECSubOpWrite.h"
+#include "osd/ECUtil.h"
+#include "osd/ECUtilL.h"
 
 using namespace std;
+
+namespace {
+
+// Counts how many genuinely single-zone (num_zones <= 1) parameter
+// instances of MultiZoneWriteThenRead proceed past that test's "is this a
+// multi-zone config?" skip guard. A correct guard keeps this at zero for
+// the whole run; a nonzero count means the guard let ordinary single-zone
+// configs through, so the test silently duplicated WriteThenRead instead
+// of exercising multi-zone behavior.
+std::atomic<int> g_multizone_wrongly_ran{0};
+
+// TearDown() runs once after every selected test has finished, regardless
+// of suite registration order, so asserting here doesn't depend on test
+// ordering the way a check inside a single TEST_P body would.
+class MultiZoneGuardCheckEnvironment : public ::testing::Environment {
+public:
+  void TearDown() override {
+    ASSERT_EQ(g_multizone_wrongly_ran.load(), 0)
+      << "MultiZoneWriteThenRead's zone guard let "
+      << g_multizone_wrongly_ran.load()
+      << " single-zone parameter instance(s) run as if they were "
+         "multi-zone";
+  }
+};
+
+::testing::Environment* const g_multizone_guard_check_env =
+  ::testing::AddGlobalTestEnvironment(new MultiZoneGuardCheckEnvironment());
+
+}  // namespace
 
 // ---------------------------------------------------------------------------
 // TestBackendBasics fixture
@@ -71,6 +104,7 @@ public:
       ec_plugin = config.ec_plugin;
       ec_technique = config.ec_technique;
       pool_flags = config.pool_flags;
+      num_zones = config.num_zones;
     } else {
       num_replicas = 3;
       min_size = 2;
@@ -80,61 +114,6 @@ public:
   void SetUp() override {
     PGBackendTestFixture::SetUp();
     initialize_scrub_infra();
-  }
-
-  /**
-   * Simulate failure of multiple OSDs by marking them down in the OSDMap.
-   * This is similar to TestECFailover::simulate_osd_failure but handles
-   * multiple failures at once.
-   */
-  void simulate_multiple_osd_failures(const std::vector<int>& failed_osds) {
-    auto new_osdmap = std::make_shared<OSDMap>();
-    new_osdmap->deepish_copy_from(*osdmap);
-
-    // Build new acting set with failed OSDs replaced by CRUSH_ITEM_NONE
-    std::vector<int> new_acting;
-    int total_osds = k + m;
-    
-    for (int i = 0; i < total_osds; i++) {
-      bool is_failed = std::find(failed_osds.begin(), failed_osds.end(), i) != failed_osds.end();
-      new_acting.push_back(is_failed ? CRUSH_ITEM_NONE : i);
-    }
-    
-    // Get the pool to use pgtemp_primaryfirst transformation
-    const pg_pool_t* pool = new_osdmap->get_pg_pool(pgid.pool());
-    ceph_assert(pool != nullptr);
-    
-    // For EC pools with optimizations, pgtemp_primaryfirst reorders the acting set
-    std::vector<int> transformed_acting = new_osdmap->pgtemp_primaryfirst(*pool, new_acting);
-    
-    // Use OSDMap::Incremental to set pg_temp and mark OSDs as down
-    OSDMap::Incremental inc(new_osdmap->get_epoch() + 1);
-    inc.fsid = new_osdmap->get_fsid();
-    
-    for (int failed_osd : failed_osds) {
-      inc.new_state[failed_osd] = CEPH_OSD_EXISTS;  // Mark as down (exists but not UP)
-    }
-    
-    // Convert to mempool vector for pg_temp
-    mempool::osdmap::vector<int> pg_temp_vec(transformed_acting.begin(), transformed_acting.end());
-    inc.new_pg_temp[pgid] = pg_temp_vec;
-
-    new_osdmap->apply_incremental(inc);
-    
-    // Finalize the CRUSH map
-    new_osdmap->crush->finalize();
-
-    // Update listener shardsets to remove failed shards
-    for (int failed_osd : failed_osds) {
-      pg_shard_t failed_shard(failed_osd, shard_id_t(failed_osd));
-      for (auto& [instance_id, list] : listeners) {
-        list->shardset.erase(failed_shard);
-        list->acting_recovery_backfill_shard_id_set.erase(shard_id_t(failed_osd));
-      }
-    }
-
-    // update_osdmap will query the OSDMap to determine the primary
-    update_osdmap(new_osdmap);
   }
 };
 
@@ -182,7 +161,7 @@ TEST_P(TestBackendBasics, WriteThenRead) {
   primary_listener->sent_messages_with_dest.clear();
 
   // Verify object can be read back correctly
-  verify_object(obj_name, test_data, 0, test_data.size());
+  verify_object(obj_name);
 
   // For EC backends: verify read messages were sent to shards
   if (backend_config.pool_type == EC) {
@@ -330,50 +309,43 @@ TEST_P(TestBackendBasics, DirectRead) {
   hobject_t hoid = make_test_object(obj_name);
 
   // Perform direct reads to each data shard (skip coding shards)
-  for (auto& [shard_id, backend] : backends) {
+  for (auto& [shard_id, osd_fixture] : osd_fixtures) {
     // Skip coding shards - only test data shards
     if (shard_id >= k) {
       continue;
     }
 
-    ASSERT_TRUE(backend != nullptr) << "Backend for shard " << shard_id << " should not be null";
-    
-    ECSwitch* ec_switch = dynamic_cast<ECSwitch*>(backend.get());
-    ASSERT_TRUE(ec_switch != nullptr) << "Backend should be ECSwitch for EC pools";
-
-    bufferlist shard_data;
-    
-    // Perform sync read with EC_DIRECT_READ flag
-    // Read the entire stripe - we expect only this shard's data back
-    int read_result = ec_switch->objects_read_local(
-      hoid,
-      0,                                    // offset
-      stripe_width,                         // length (full stripe)
-      CEPH_OSD_RMW_FLAG_EC_DIRECT_READ,    // op_flags with direct read flag
-      &shard_data
-    );
-
-    EXPECT_GE(read_result, 0)
-      << param.label << " direct read to shard " << shard_id << " should complete successfully";
-
-    if (obj_name == "test_direct_read_EC_ISA_Opt_k4m2_su4k_4k")
+    for (auto& [spgid, test_pg] : osd_fixture->pgs)
     {
-      std::cout << obj_name << " is the test of interest" << std::endl;
-    }
+      if (test_pg && test_pg->has_backend())
+      {
+        PGBackend* backend = test_pg->backend.get();
+        ASSERT_TRUE(backend != nullptr) << "Backend for shard " << shard_id << " should not be null";
 
-    // For direct reads, we expect to get back only the data for this shard
-    // which is one stripe_unit
-    ASSERT_EQ(shard_data.length(), stripe_unit)
-      << param.label << " shard " << shard_id << " should return " << stripe_unit << " bytes";
+        bufferlist shard_data;
 
-    // Verify data integrity: this shard should contain the expected pattern
-    const char* buf = shard_data.c_str();
-    char expected_char = 'A' + (shard_id % 26);
-    
-    for (size_t i = 0; i < stripe_unit; i++) {
-      ASSERT_EQ(buf[i], expected_char)
-        << param.label << " shard " << shard_id << " byte " << i
-        << " should be '" << expected_char << "'";
+        // Read the entire stripe - we expect only this shard's data back
+        int read_result = direct_read(backend, hoid, 0, stripe_width, shard_data);
+
+        EXPECT_GE(read_result, 0)
+          << param.label << " direct read to shard " << shard_id << " should complete successfully";
+
+        // For direct reads, we expect to get back only the data for this shard
+        // which is one stripe_unit
+        ASSERT_EQ(shard_data.length(), stripe_unit)
+          << param.label << " shard " << shard_id << " should return " << stripe_unit << " bytes";
+
+        // Verify data integrity: this shard should contain the expected pattern
+        const char* buf = shard_data.c_str();
+        char expected_char = 'A' + (shard_id % 26);
+
+        for (size_t i = 0; i < stripe_unit; i++)
+        {
+          ASSERT_EQ(buf[i], expected_char)
+            << param.label << " shard " << shard_id << " byte " << i
+            << " should be '" << expected_char << "'";
+        }
+      }
     }
   }
 
@@ -382,6 +354,258 @@ TEST_P(TestBackendBasics, DirectRead) {
   if (primary_listener) {
     primary_listener->sent_messages.clear();
   }
+}
+
+/**
+ * DirectReadOfOtherShardsChunk - a direct read sent to a data shard returns
+ * only that shard's data, so a read within another shard's chunk returns
+ * nothing.
+ */
+TEST_P(TestBackendBasics, DirectReadOfOtherShardsChunk) {
+  const auto& backend_config = GetParam().backend;
+
+  if (backend_config.pool_type != EC ||
+      !(backend_config.pool_flags & pg_pool_t::FLAG_EC_OPTIMIZATIONS)) {
+    GTEST_SKIP() << "Direct reads need optimized EC";
+  }
+
+  const std::string obj_name = "test_direct_read_other_" +
+    backend_config.label + "_" + GetParam().write_read.label;
+  const int num_chunks = 2 * k;
+  const uint64_t read_len = stripe_unit / 2;
+
+  std::string data;
+  for (int c = 0; c < num_chunks; c++) {
+    data.append(stripe_unit, 'A' + c);
+  }
+  ASSERT_EQ(0, create_and_write(obj_name, data));
+  hobject_t hoid = make_test_object(obj_name);
+
+  for (auto& [shard_id, osd_fixture] : osd_fixtures) {
+    if (shard_id >= k) {
+      continue;
+    }
+    for (auto& [spgid, test_pg] : osd_fixture->pgs) {
+      if (!test_pg || !test_pg->has_backend()) {
+        continue;
+      }
+      ECSwitch* ec_switch = dynamic_cast<ECSwitch*>(test_pg->backend.get());
+      ASSERT_NE(nullptr, ec_switch);
+
+      for (int c = 0; c < num_chunks; c++) {
+        bufferlist bl;
+        ASSERT_GE(ec_switch->objects_read_local(
+                    hoid, c * stripe_unit, read_len, 0, &bl), 0);
+        if (c % k == shard_id) {
+          EXPECT_EQ(std::string(read_len, 'A' + c), bl.to_str())
+            << "shard " << shard_id << " chunk " << c;
+        } else {
+          EXPECT_EQ(0u, bl.length())
+            << "shard " << shard_id << " read chunk " << c << " and got "
+            << bl.length() << " bytes";
+        }
+      }
+    }
+  }
+}
+
+/**
+ * DirectReadRefusedForOtherShardsData - a direct read op with a read that
+ * holds none of the shard's data is refused with -EINVAL. Clients without the
+ * fix for https://tracker.ceph.com/issues/80836 send such ops.
+ */
+TEST_P(TestBackendBasics, DirectReadRefusedForOtherShardsData) {
+  const auto& backend_config = GetParam().backend;
+
+  if (backend_config.pool_type != EC ||
+      !(backend_config.pool_flags & pg_pool_t::FLAG_EC_OPTIMIZATIONS)) {
+    GTEST_SKIP() << "Direct reads need optimized EC";
+  }
+
+  const std::string obj_name = "test_direct_read_refused_" +
+    backend_config.label + "_" + GetParam().write_read.label;
+  const int num_chunks = 2 * k;
+  const uint64_t read_len = stripe_unit / 2;
+
+  std::string data;
+  for (int c = 0; c < num_chunks; c++) {
+    data.append(stripe_unit, 'A' + c);
+  }
+  ASSERT_EQ(0, create_and_write(obj_name, data));
+  hobject_t hoid = make_test_object(obj_name);
+
+  for (auto& [shard_id, osd_fixture] : osd_fixtures) {
+    // Each zone holds a copy of shards 0..k+m-1.
+    const int rel_shard = shard_id % (k + m);
+    for (auto& [spgid, test_pg] : osd_fixture->pgs) {
+      if (!test_pg || !test_pg->has_backend()) {
+        continue;
+      }
+      PGBackend* backend = test_pg->backend.get();
+
+      for (int c = 0; c < num_chunks; c++) {
+        bufferlist bl;
+        int r = direct_read(backend, hoid, c * stripe_unit, read_len, bl);
+        if (rel_shard < k && c % k == rel_shard) {
+          EXPECT_EQ(int(read_len), r) << "shard " << shard_id << " chunk " << c;
+          EXPECT_EQ(std::string(read_len, 'A' + c), bl.to_str())
+            << "shard " << shard_id << " chunk " << c;
+        } else {
+          EXPECT_EQ(-EINVAL, r) << "shard " << shard_id << " chunk " << c;
+          EXPECT_EQ(0u, bl.length()) << "shard " << shard_id << " chunk " << c;
+        }
+      }
+
+      // Zero length reads the whole object, which no shard holds.
+      bufferlist bl;
+      EXPECT_EQ(-EINVAL, direct_read(backend, hoid, 0, 0, bl))
+        << "shard " << shard_id;
+
+      // The op of such a client: a read of this shard's chunk, then a read
+      // of the next shard's chunk.
+      if (rel_shard < k) {
+        std::vector<OSDOp> ops(2);
+        for (int i = 0; i < 2; i++) {
+          ops[i].op.op = CEPH_OSD_OP_READ;
+          ops[i].op.extent.offset = (rel_shard + i) * stripe_unit;
+          ops[i].op.extent.length = read_len;
+        }
+        EXPECT_EQ(-EINVAL, backend->check_direct_read(ops))
+          << "shard " << shard_id;
+      }
+    }
+  }
+}
+
+/*
+ * DirectReadRefusedOnLegacyEC - a direct read to a pool without EC
+ * optimizations is refused with -EOPNOTSUPP. A client only sends a direct read
+ * to an optimized EC pool, so reaching one here is a client bug; do_op refuses
+ * it rather than serve it from a shard that cannot, which is why the backend
+ * may then assume a direct read is optimized.
+ */
+TEST_P(TestBackendBasics, DirectReadRefusedOnLegacyEC) {
+  const auto& backend_config = GetParam().backend;
+
+  if (backend_config.pool_type != EC ||
+      (backend_config.pool_flags & pg_pool_t::FLAG_EC_OPTIMIZATIONS)) {
+    GTEST_SKIP() << "Only legacy (non-optimized) EC refuses direct reads";
+  }
+
+  hobject_t hoid = make_test_object("test_direct_read_legacy_" +
+    backend_config.label);
+
+  for (auto& [shard_id, osd_fixture] : osd_fixtures) {
+    for (auto& [spgid, test_pg] : osd_fixture->pgs) {
+      if (!test_pg || !test_pg->has_backend()) {
+        continue;
+      }
+      PGBackend* backend = test_pg->backend.get();
+      bufferlist bl;
+      EXPECT_EQ(-EOPNOTSUPP, direct_read(backend, hoid, 0, stripe_unit, bl))
+        << "shard " << shard_id;
+      EXPECT_EQ(0u, bl.length()) << "shard " << shard_id;
+    }
+  }
+}
+
+TEST_P(TestBackendBasics, TruncateGrowWithSuspendedReads)
+{
+  const auto& backend_config = GetParam().backend;
+
+  if (backend_config.pool_type != EC) {
+    GTEST_SKIP() << "TruncateGrowWithSuspendedReads test only applies to EC backends";
+  }
+
+  const uint64_t chunk_size = stripe_unit;
+  const uint64_t stripe_width = get_stripe_width();
+
+  std::string obj = "delayed_x_" + backend_config.label;
+
+  uint64_t object_size = stripe_width * 2;
+  {
+    std::string data(object_size, 'A');
+    ASSERT_EQ(0, create_and_write(obj, data));
+  }
+
+  {
+    auto new_osdmap = std::make_shared<OSDMap>();
+    new_osdmap->deepish_copy_from(*osdmap);
+    new_osdmap->inc_epoch();
+    update_osdmap(new_osdmap);
+  }
+
+  event_loop->suspend_to_osd(0);
+
+  {
+    std::string data(chunk_size, 'B');
+    ASSERT_EQ(-EINPROGRESS, write(obj, stripe_width - chunk_size, data, object_size));
+  }
+
+  {
+    ASSERT_EQ(-EINPROGRESS, truncate_and_write(obj, object_size, stripe_width,
+      {{stripe_width * 3 - chunk_size, std::string(chunk_size, 'C')}}));
+    object_size = stripe_width * 3;
+  }
+
+  {
+    std::string data(chunk_size, 'D');
+    ASSERT_EQ(-EINPROGRESS, write(obj, stripe_width * 3 - chunk_size, data, object_size));
+  }
+
+  event_loop->unsuspend_to_osd(0);
+  event_loop->run_until_idle();
+
+  // Delete object so teardown scrub doesn't verify against stale ObjectTracker state
+  delete_object(obj);
+}
+
+// Emulate a rollback operation. We use multiple objects here in an attempt
+// to provoke rollback invalidation issues with suspended operations.
+TEST_P(TestBackendBasics, RollbackInvalidateRealistic)
+{
+  const auto& backend_config = GetParam().backend;
+
+  if (backend_config.pool_type != EC) {
+    GTEST_SKIP() << "Test only applies to EC backends";
+  }
+
+  const uint64_t stripe_width = get_stripe_width();
+  const uint64_t chunk_size = stripe_unit;
+
+  std::string obj_a = "rollback_a_" + backend_config.label;
+  std::string obj_b = "rollback_b_" + backend_config.label;
+
+  ASSERT_EQ(0, create_and_write(obj_a, std::string(stripe_width, 'A')));
+  ASSERT_EQ(0, create_and_write(obj_b, std::string(stripe_width, 'B')));
+  
+  // Create snap=1 for obj_a so rollback() has a source object to clone from.
+  ASSERT_EQ(0, create_snapshot(obj_a, stripe_width));
+
+  // Flush extent cache.
+  {
+    auto new_osdmap = std::make_shared<OSDMap>();
+    new_osdmap->deepish_copy_from(*osdmap);
+    new_osdmap->inc_epoch();
+    update_osdmap(new_osdmap);
+  }
+
+  // obj_b write first — its reads block waiting_ops.
+  write(obj_b, 0, std::string(chunk_size, 'W'), stripe_width, false);
+
+  // Rollback obj_a — queued behind obj_b, can't be processed yet.
+  rollback(obj_a, stripe_width, false);
+
+  // Partial write on obj_a — queued behind the rollback.
+  write(obj_a, 0, std::string(chunk_size, 'R'), stripe_width, false);
+
+  // Drain: obj_b completes → rollback invalidation fires (bug: growth
+  // hole lost) → obj_a's write reads survive → send_reads(0) → assert.
+  event_loop->run_until_idle();
+
+  // Delete objects so teardown scrub doesn't verify against stale ObjectTracker state
+  delete_object(obj_a);
+  delete_object(obj_b);
 }
 
 // ---------------------------------------------------------------------------
@@ -428,7 +652,7 @@ TEST_P(TestBackendBasics, TruncateAndWrite) {
   uint64_t second_write_offset = stripe_unit * (k + 1);
   uint64_t final_size = second_write_offset + stripe_unit;
   
-  result = write(
+  result = truncate_and_write(
     obj_name,
     initial_size,
     0,  // truncate to 0
@@ -507,7 +731,7 @@ TEST_P(TestBackendBasics, TruncateExpandAndWrite) {
   const uint64_t write_offset = stripe_unit / 2;  // 2k
   const uint64_t write_size = stripe_unit / 2;    // 2k
   
-  result = write(
+  result = truncate_and_write(
     obj_name,
     initial_size,
     truncate_size,  // truncate to 22k (expand from 8k)
@@ -594,7 +818,7 @@ TEST_P(TestBackendBasics, TruncateToChunkSizeAndWrite) {
   uint64_t second_write_offset = stripe_unit * (k + 1);
   uint64_t final_size = second_write_offset + stripe_unit;
   
-  result = write(
+  result = truncate_and_write(
     obj_name,
     initial_size,
     stripe_unit,  // truncate to chunk_size (4k)
@@ -678,7 +902,7 @@ TEST_P(TestBackendBasics, TruncateToChunkSizeAndWriteToSameSize) {
   uint64_t second_write_offset = stripe_unit * (k + 1);
   uint64_t final_size = second_write_offset + stripe_unit;
   
-  result = write(
+  result = truncate_and_write(
     obj_name,
     initial_size,
     stripe_unit,  // truncate to chunk_size (4k)
@@ -722,27 +946,370 @@ TEST_P(TestBackendBasics, TruncateToChunkSizeAndWriteToSameSize) {
 }
 
 // ---------------------------------------------------------------------------
-// Backend configurations and size parameters
+// TestBackendBasics: MultiZoneWriteThenRead
+// ---------------------------------------------------------------------------
+
+/**
+ * MultiZoneWriteThenRead - test write then read with multiple zones.
+ *
+ * This test verifies that EC pools configured with multiple zones (num_zones > 0)
+ * can successfully write and read data. The test:
+ * 1. Skips non-EC backends and EC backends without zones
+ * 2. Writes data to an object
+ * 3. Reads the data back
+ * 4. Verifies data integrity
+ *
+ * With zones enabled, the pool size is num_zones * (k+m), so there are more
+ * shards distributed across multiple failure domains.
+ */
+TEST_P(TestBackendBasics, MultiZoneWriteThenRead) {
+  const auto& param = GetParam().write_read;
+  const auto& backend_config = GetParam().backend;
+
+  // Skip test for non-EC backends
+  if (backend_config.pool_type != EC) {
+    GTEST_SKIP() << "MultiZoneWriteThenRead test only applies to EC backends";
+  }
+
+  // Skip test if only a single zone is configured, mirroring the
+  // MultiZoneFailover guard below.
+  if (backend_config.num_zones <= 1) {
+    GTEST_SKIP() << "MultiZoneWriteThenRead test requires num_zones > 1";
+  }
+
+  // Independent regression canary for the guard-inversion bug this test
+  // once had (a "num_zones == 0" guard that never fired): kept separate
+  // from the skip check above on purpose, so that if the skip guard's
+  // condition ever regresses without this line being touched too, the
+  // suite-wide assertion in MultiZoneGuardCheckEnvironment::TearDown()
+  // still catches it.
+  if (backend_config.num_zones <= 1) {
+    g_multizone_wrongly_ran++;
+  }
+
+  std::string test_data(param.size, param.fill);
+  std::string obj_name = "test_multizone_" + backend_config.label + "_" + param.label;
+
+  // Execute create+write operation and verify
+  create_and_write_verify(obj_name, test_data);
+
+  // Verify messages were sent to shards across zones
+  auto* primary_listener = get_primary_listener();
+  ASSERT_TRUE(primary_listener != nullptr) << "Primary listener should exist";
+  ASSERT_GT(primary_listener->sent_messages.size(), 0u)
+    << "Should send messages to shards across zones";
+
+  // Verify EC write messages were sent
+  int write_messages_sent = 0;
+  for (auto msg : primary_listener->sent_messages) {
+    if (msg->get_type() == MSG_OSD_EC_WRITE) {
+      write_messages_sent++;
+    }
+  }
+  ASSERT_GT(write_messages_sent, 0) << "Should send EC write messages to multiple zones";
+
+  // With zones, we expect messages to be sent to num_zones * (k+m) shards
+  // However, the actual number of messages may vary based on the write pattern
+  // and optimization flags, so we just verify that messages were sent
+
+  // Clear sent messages before read to distinguish read messages
+  primary_listener->sent_messages.clear();
+  primary_listener->sent_messages_with_dest.clear();
+
+  // Verify object can be read back correctly across zones
+  verify_object(obj_name);
+
+  // Verify read messages were sent to shards across zones
+  primary_listener = get_primary_listener();
+  ASSERT_TRUE(primary_listener != nullptr) << "Primary listener should exist";
+  ASSERT_GT(primary_listener->sent_messages.size(), 0u)
+    << "Should send read messages to EC shards across zones";
+
+  // All events should be processed by now
+  ASSERT_FALSE(event_loop->has_events()) << "Event loop should be idle after read";
+
+  primary_listener = get_primary_listener();
+  if (primary_listener) {
+    primary_listener->sent_messages.clear();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// TestBackendBasics: MultiZoneFailover
+// ---------------------------------------------------------------------------
+
+/**
+ * MultiZoneFailover - test write, fail first half of OSDs, then degraded read.
+ *
+ * This test verifies that EC pools with multiple zones can handle zone failures
+ * and perform degraded reads with EC reconstruction. The test:
+ * 1. Requires num_zones > 1 (multiple zones)
+ * 2. Writes data to an object
+ * 3. Fails the first half of the OSDs (simulating a zone failure)
+ * 4. Performs a degraded read and verifies data integrity via EC reconstruction
+ *
+ * With 2 zones and k=4, m=2, we have 12 total shards (2 zones × 6 shards).
+ * Failing the first 6 OSDs (one complete zone) should still allow reads
+ * because we have k=4 data chunks and m=2 coding chunks, and the remaining
+ * 6 shards provide sufficient redundancy.
+ */
+TEST_P(TestBackendBasics, MultiZoneFailover) {
+  const auto& param = GetParam().write_read;
+  const auto& backend_config = GetParam().backend;
+
+  // Skip test for non-EC backends
+  if (backend_config.pool_type != EC) {
+    GTEST_SKIP() << "MultiZoneFailover test only applies to EC backends";
+  }
+
+  // Skip test if zones are not configured or only one zone
+  if (backend_config.num_zones <= 1) {
+    GTEST_SKIP() << "MultiZoneFailover test requires num_zones > 1";
+  }
+
+  std::string test_data(param.size, param.fill);
+  std::string obj_name = "test_zone_failover_" + backend_config.label + "_" + param.label;
+
+  // Write data before failure and verify
+  create_and_write_verify(obj_name, test_data);
+
+  // Calculate how many OSDs to fail (first half)
+  int total_osds = backend_config.num_zones * (k + m);
+  int osds_to_fail = total_osds / 2;
+
+  // Build list of OSDs to fail (first half)
+  std::set<int> failed_osds;
+  for (int i = 0; i < osds_to_fail; i++) {
+    failed_osds.insert(i);
+  }
+
+  // Simulate failure of first half of OSDs
+  simulate_multiple_osd_failures(failed_osds);
+
+  // Verify the primary has changed (OSD 0 was in the first half)
+  auto* new_primary_listener = get_primary_listener();
+  ASSERT_TRUE(new_primary_listener != nullptr) << "Should have a primary after failover";
+
+  // The new primary should not be one of the failed OSDs
+  ASSERT_FALSE(failed_osds.contains(new_primary_listener->whoami_shard().osd));
+
+  // Perform degraded read after failover and verify data integrity
+  verify_object(obj_name);
+
+  // Verify OSDMap epoch incremented
+  EXPECT_GT(new_primary_listener->osdmap->get_epoch(), 1)
+    << "OSDMap epoch should have incremented after failover";
+
+  // Clean up
+  if (new_primary_listener) {
+    new_primary_listener->sent_messages.clear();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// TestBackendBasics: shrinking objects written before EC optimizations
 // ---------------------------------------------------------------------------
 
 namespace {
 
+uint64_t shard_size_on_disk(PGBackendTestFixture& f, TestPG* pg,
+                            const hobject_t& hoid, int shard)
+{
+  ghobject_t ghoid(hoid, ghobject_t::NO_GEN, shard_id_t(shard));
+  struct stat st;
+  int r = f.get_osd_fixture(pg->pg_whoami.osd)->store->stat(pg->ch, ghoid, &st);
+  EXPECT_EQ(0, r) << "failed to stat shard " << shard;
+  return r == 0 ? st.st_size : 0;
+}
+
+}  // namespace
+
+// Without EC optimizations, every shard is padded to the stripe.
+TEST_P(TestBackendBasics, LegacyShardsArePadded) {
+  const auto& param = GetParam().write_read;
+  const auto& backend_config = GetParam().backend;
+  if (backend_config.pool_type != EC ||
+      (pool_flags & pg_pool_t::FLAG_EC_OPTIMIZATIONS) ||
+      param.label != "4k") {
+    GTEST_SKIP() << "only applies to legacy EC pools";
+  }
+
+  std::string obj_name = "test_legacy_padded_" + backend_config.label;
+  const uint64_t stripe_width = k * stripe_unit;
+  const uint64_t size = 4 * stripe_width + stripe_unit;
+  ASSERT_EQ(0, create_and_write(obj_name, std::string(size, 'X')));
+
+  hobject_t hoid = make_test_object(obj_name);
+  for (int shard = 0; shard < get_instance_count(); shard++) {
+    EXPECT_EQ(5 * stripe_unit,
+              shard_size_on_disk(*this, get_test_pg_by_shard(shard), hoid, shard))
+      << "shard " << shard;
+  }
+}
+
+// Lay out an object as a pool without EC optimizations would: every shard
+// zero-padded to the stripe, with a hinfo attr.
+static void make_legacy_layout(PGBackendTestFixture& f,
+                               const hobject_t& hoid,
+                               int k, int m,
+                               uint64_t legacy_shard_size)
+{
+  for (int shard = 0; shard < f.get_instance_count(); shard++) {
+    TestPG* pg = f.get_test_pg_by_shard(shard);
+    ghobject_t ghoid(hoid, ghobject_t::NO_GEN, shard_id_t(shard));
+    uint64_t size = shard_size_on_disk(f, pg, hoid, shard);
+    ObjectStore::Transaction t;
+    if (size < legacy_shard_size) {
+      bufferlist zeros;
+      zeros.append_zero(legacy_shard_size - size);
+      t.write(pg->ch->cid, ghoid, size, zeros.length(), zeros);
+    }
+    ECLegacy::ECUtilL::HashInfo hinfo(k + m);
+    hinfo.set_total_chunk_size_clear_hash(legacy_shard_size);
+    bufferlist hbl;
+    encode(hinfo, hbl);
+    t.setattr(pg->ch->cid, ghoid, ECUtil::get_hinfo_key(), hbl);
+    ASSERT_EQ(0, f.get_osd_fixture(pg->pg_whoami.osd)->store->queue_transaction(
+      pg->ch, std::move(t)));
+  }
+}
+
+// Truncating a legacy object to a stripe boundary, like a discard at the end
+// of an RBD object, must trim the padding on every shard.
+TEST_P(TestBackendBasics, TruncateLegacyObject) {
+  const auto& param = GetParam().write_read;
+  const auto& backend_config = GetParam().backend;
+  if (backend_config.pool_type != EC ||
+      !(pool_flags & pg_pool_t::FLAG_EC_OPTIMIZATIONS) ||
+      param.label != "4k") {
+    GTEST_SKIP() << "only applies to optimized EC pools";
+  }
+
+  std::string obj_name = "test_truncate_legacy_" + backend_config.label;
+  const uint64_t stripe_width = k * stripe_unit;
+  const uint64_t old_size = 4 * stripe_width + stripe_unit;
+  const uint64_t new_size = 4 * stripe_width;
+  std::string data(old_size, 'X');
+  ASSERT_EQ(0, create_and_write(obj_name, data));
+
+  hobject_t hoid = make_test_object(obj_name);
+  ASSERT_NO_FATAL_FAILURE(make_legacy_layout(*this, hoid, k, m, 5 * stripe_unit));
+  ASSERT_FALSE(scrub_object(obj_name)) << "scrub should accept the legacy layout";
+
+  ASSERT_EQ(0, truncate_and_write(obj_name, old_size, new_size, {}));
+
+  const ECUtil::stripe_info_t sinfo(k, m, stripe_width,
+                                    osdmap->get_pg_pool(pool_id));
+  for (int shard = 0; shard < get_instance_count(); shard++) {
+    EXPECT_EQ(sinfo.object_size_to_shard_size(new_size, shard_id_t(shard)),
+              shard_size_on_disk(*this, get_test_pg_by_shard(shard), hoid, shard))
+      << "shard " << shard;
+  }
+  EXPECT_FALSE(scrub_object(obj_name));
+  verify_object(obj_name, data.substr(0, new_size), 0, new_size);
+}
+
+// With chunks larger than a page, shard 0 and the parity shards are padded
+// too.
+TEST_P(TestBackendBasics, TruncateLegacyObjectPartialChunk) {
+  const auto& param = GetParam().write_read;
+  const auto& backend_config = GetParam().backend;
+  if (backend_config.pool_type != EC ||
+      !(pool_flags & pg_pool_t::FLAG_EC_OPTIMIZATIONS) ||
+      param.label != "4k" || stripe_unit == EC_ALIGN_SIZE) {
+    GTEST_SKIP() << "only applies to optimized EC pools with chunks larger than a page";
+  }
+
+  std::string obj_name = "test_truncate_legacy_partial_" + backend_config.label;
+  const uint64_t stripe_width = k * stripe_unit;
+  const uint64_t old_size = 4 * stripe_width + EC_ALIGN_SIZE;
+  const uint64_t new_size = 4 * stripe_width;
+  std::string data(old_size, 'X');
+  ASSERT_EQ(0, create_and_write(obj_name, data));
+
+  hobject_t hoid = make_test_object(obj_name);
+  ASSERT_NO_FATAL_FAILURE(make_legacy_layout(*this, hoid, k, m, 5 * stripe_unit));
+
+  ASSERT_EQ(0, truncate_and_write(obj_name, old_size, new_size, {}));
+
+  const ECUtil::stripe_info_t sinfo(k, m, stripe_width,
+                                    osdmap->get_pg_pool(pool_id));
+  for (int shard = 0; shard < get_instance_count(); shard++) {
+    EXPECT_EQ(sinfo.object_size_to_shard_size(new_size, shard_id_t(shard)),
+              shard_size_on_disk(*this, get_test_pg_by_shard(shard), hoid, shard))
+      << "shard " << shard;
+  }
+  EXPECT_FALSE(scrub_object(obj_name));
+  verify_object(obj_name, data.substr(0, new_size), 0, new_size);
+}
+
+// Truncating into the middle of a stripe, like a write-zeroes at the end of
+// an RBD object, must also trim shards whose expected size does not shrink.
+TEST_P(TestBackendBasics, TruncateLegacyObjectUnaligned) {
+  const auto& param = GetParam().write_read;
+  const auto& backend_config = GetParam().backend;
+  if (backend_config.pool_type != EC ||
+      !(pool_flags & pg_pool_t::FLAG_EC_OPTIMIZATIONS) ||
+      param.label != "4k" || k < 4) {
+    GTEST_SKIP() << "only applies to optimized EC pools with k >= 4";
+  }
+
+  std::string obj_name = "test_truncate_legacy_unaligned_" + backend_config.label;
+  const uint64_t stripe_width = k * stripe_unit;
+  const uint64_t old_size = 5 * stripe_width + stripe_unit;
+  const uint64_t new_size = 4 * stripe_width + 3 * stripe_unit;
+  std::string data(old_size, 'X');
+  ASSERT_EQ(0, create_and_write(obj_name, data));
+
+  hobject_t hoid = make_test_object(obj_name);
+  ASSERT_NO_FATAL_FAILURE(make_legacy_layout(*this, hoid, k, m, 6 * stripe_unit));
+  ASSERT_FALSE(scrub_object(obj_name)) << "scrub should accept the legacy layout";
+
+  ASSERT_EQ(0, truncate_and_write(obj_name, old_size, new_size, {}));
+
+  const ECUtil::stripe_info_t sinfo(k, m, stripe_width,
+                                    osdmap->get_pg_pool(pool_id));
+  for (int shard = 0; shard < get_instance_count(); shard++) {
+    EXPECT_EQ(sinfo.object_size_to_shard_size(new_size, shard_id_t(shard)),
+              shard_size_on_disk(*this, get_test_pg_by_shard(shard), hoid, shard))
+      << "shard " << shard;
+  }
+  EXPECT_FALSE(scrub_object(obj_name));
+  verify_object(obj_name, data.substr(0, new_size), 0, new_size);
+}
+
+// ---------------------------------------------------------------------------
+// Backend configurations and size parameters
+// ---------------------------------------------------------------------------
+//
+// NOTE: there used to be MultiZoneWriteThenRead and MultiZoneFailover tests
+// here. Every kBackendConfigs entry below has num_zones == 1, so both were
+// dead weight: MultiZoneFailover's num_zones > 1 guard meant it never ran,
+// and MultiZoneWriteThenRead's num_zones == 0 guard meant it always ran but
+// was never actually exercising a multi-zone configuration (identical to
+// WriteThenRead). Real multi-zone coverage belongs with the PR that
+// implements multi-zone EC support.
+
+namespace {
+
 const std::vector<BackendConfig> kBackendConfigs = {
-  {PGBackendTestFixture::REPLICATED, "", "", 0, 4096, 4, 2, "Replicated"},
+  {PGBackendTestFixture::REPLICATED, "", "", 0, 4096, 4, 2, 0, "Replicated"},
 #ifdef WITH_EC_ISA_PLUGIN
-  {PGBackendTestFixture::EC, "isa", "reed_sol_van", pg_pool_t::FLAG_EC_OVERWRITES | pg_pool_t::FLAG_EC_OPTIMIZATIONS,  4096,  4, 2, "EC_ISA_Opt_k4m2_su4k"},
-  {PGBackendTestFixture::EC, "isa", "reed_sol_van", pg_pool_t::FLAG_EC_OVERWRITES | pg_pool_t::FLAG_EC_OPTIMIZATIONS,  8192,  4, 2, "EC_ISA_Opt_k4m2_su8k"},
-  {PGBackendTestFixture::EC, "isa", "reed_sol_van", pg_pool_t::FLAG_EC_OVERWRITES | pg_pool_t::FLAG_EC_OPTIMIZATIONS,  16384, 4, 2, "EC_ISA_Opt_k4m2_su16k"},
-  {PGBackendTestFixture::EC, "isa", "reed_sol_van", pg_pool_t::FLAG_EC_OVERWRITES | pg_pool_t::FLAG_EC_OPTIMIZATIONS,  4096,  2, 1, "EC_ISA_Opt_k2m1_su4k"},
-  {PGBackendTestFixture::EC, "isa", "reed_sol_van", pg_pool_t::FLAG_EC_OVERWRITES | pg_pool_t::FLAG_EC_OPTIMIZATIONS,  4096,  8, 3, "EC_ISA_Opt_k8m3_su4k"},
-  {PGBackendTestFixture::EC, "isa", "reed_sol_van", pg_pool_t::FLAG_EC_OVERWRITES, 4096,  4, 2, "EC_ISA_NonOpt_k4m2_su4k"},
+  {PGBackendTestFixture::EC, "isa", "reed_sol_van", pg_pool_t::FLAG_EC_OVERWRITES | pg_pool_t::FLAG_EC_OPTIMIZATIONS,  4096,  4, 2, 1, "EC_ISA_Opt_k4m2_su4k"},
+  {PGBackendTestFixture::EC, "isa", "reed_sol_van", pg_pool_t::FLAG_EC_OVERWRITES | pg_pool_t::FLAG_EC_OPTIMIZATIONS,  8192,  4, 2, 1, "EC_ISA_Opt_k4m2_su8k"},
+  {PGBackendTestFixture::EC, "isa", "reed_sol_van", pg_pool_t::FLAG_EC_OVERWRITES | pg_pool_t::FLAG_EC_OPTIMIZATIONS,  16384, 4, 2, 1, "EC_ISA_Opt_k4m2_su16k"},
+  {PGBackendTestFixture::EC, "isa", "reed_sol_van", pg_pool_t::FLAG_EC_OVERWRITES | pg_pool_t::FLAG_EC_OPTIMIZATIONS,  4096,  2, 1, 1, "EC_ISA_Opt_k2m1_su4k"},
+  {PGBackendTestFixture::EC, "isa", "reed_sol_van", pg_pool_t::FLAG_EC_OVERWRITES | pg_pool_t::FLAG_EC_OPTIMIZATIONS,  4096,  8, 3, 1, "EC_ISA_Opt_k8m3_su4k"},
+  {PGBackendTestFixture::EC, "isa", "reed_sol_van", pg_pool_t::FLAG_EC_OVERWRITES, 4096,  4, 2, 1, "EC_ISA_NonOpt_k4m2_su4k"},
+  // Test configuration with num_zones set to 2 (size will be 2 * (4+2) = 12)
+  {PGBackendTestFixture::EC, "isa", "reed_sol_van", pg_pool_t::FLAG_EC_OVERWRITES | pg_pool_t::FLAG_EC_OPTIMIZATIONS,  4096,  4, 2, 2, "EC_ISA_Opt_k4m2_zones2"},
 #endif
-  {PGBackendTestFixture::EC, "jerasure", "reed_sol_van", pg_pool_t::FLAG_EC_OVERWRITES | pg_pool_t::FLAG_EC_OPTIMIZATIONS,  4096,  4, 2, "EC_Jerasure_Opt_k4m2_su4k"},
-  {PGBackendTestFixture::EC, "jerasure", "reed_sol_van", pg_pool_t::FLAG_EC_OVERWRITES | pg_pool_t::FLAG_EC_OPTIMIZATIONS,  8192,  4, 2, "EC_Jerasure_Opt_k4m2_su8k"},
-  {PGBackendTestFixture::EC, "jerasure", "reed_sol_van", pg_pool_t::FLAG_EC_OVERWRITES | pg_pool_t::FLAG_EC_OPTIMIZATIONS,  16384, 4, 2, "EC_Jerasure_Opt_k4m2_su16k"},
-  {PGBackendTestFixture::EC, "jerasure", "reed_sol_van", pg_pool_t::FLAG_EC_OVERWRITES | pg_pool_t::FLAG_EC_OPTIMIZATIONS,  4096,  2, 1, "EC_Jerasure_Opt_k2m1_su4k"},
-  {PGBackendTestFixture::EC, "jerasure", "reed_sol_van", pg_pool_t::FLAG_EC_OVERWRITES | pg_pool_t::FLAG_EC_OPTIMIZATIONS,  4096,  8, 3, "EC_Jerasure_Opt_k8m3_su4k"},
-  {PGBackendTestFixture::EC, "jerasure", "reed_sol_van", pg_pool_t::FLAG_EC_OVERWRITES, 4096,  4, 2, "EC_Jerasure_NonOpt_k4m2_su4k"},
+  {PGBackendTestFixture::EC, "jerasure", "reed_sol_van", pg_pool_t::FLAG_EC_OVERWRITES | pg_pool_t::FLAG_EC_OPTIMIZATIONS,  4096,  4, 2, 1, "EC_Jerasure_Opt_k4m2_su4k"},
+  {PGBackendTestFixture::EC, "jerasure", "reed_sol_van", pg_pool_t::FLAG_EC_OVERWRITES | pg_pool_t::FLAG_EC_OPTIMIZATIONS,  8192,  4, 2, 1, "EC_Jerasure_Opt_k4m2_su8k"},
+  {PGBackendTestFixture::EC, "jerasure", "reed_sol_van", pg_pool_t::FLAG_EC_OVERWRITES | pg_pool_t::FLAG_EC_OPTIMIZATIONS,  16384, 4, 2, 1, "EC_Jerasure_Opt_k4m2_su16k"},
+  {PGBackendTestFixture::EC, "jerasure", "reed_sol_van", pg_pool_t::FLAG_EC_OVERWRITES | pg_pool_t::FLAG_EC_OPTIMIZATIONS,  4096,  2, 1, 1, "EC_Jerasure_Opt_k2m1_su4k"},
+  {PGBackendTestFixture::EC, "jerasure", "reed_sol_van", pg_pool_t::FLAG_EC_OVERWRITES | pg_pool_t::FLAG_EC_OPTIMIZATIONS,  4096,  8, 3, 1, "EC_Jerasure_Opt_k8m3_su4k"},
+  {PGBackendTestFixture::EC, "jerasure", "reed_sol_van", pg_pool_t::FLAG_EC_OVERWRITES, 4096,  4, 2, 1, "EC_Jerasure_NonOpt_k4m2_su4k"},
 };
 
 const std::vector<WriteReadParam> kSizeParams = {
@@ -838,7 +1405,8 @@ public:
     // Use OSDMap::Incremental to set pg_temp with the transformed acting set
     OSDMap::Incremental inc(new_osdmap->get_epoch() + 1);
     inc.fsid = new_osdmap->get_fsid();
-    inc.new_state[failed_osd] = CEPH_OSD_EXISTS;  // Mark as down (exists but not UP)
+    ceph_assert(new_osdmap->is_up(failed_osd));
+    inc.new_state[failed_osd] = CEPH_OSD_UP;  // toggles UP: marks it down
     
     // Convert to mempool vector for pg_temp
     mempool::osdmap::vector<int> pg_temp_vec(transformed_acting.begin(), transformed_acting.end());
@@ -849,11 +1417,7 @@ public:
     // Finalize the CRUSH map to ensure working_size is calculated
     new_osdmap->crush->finalize();
 
-    pg_shard_t failed_shard(failed_osd, shard_id_t(failed_osd));
-    for (auto& [instance_id, list] : listeners) {
-      list->shardset.erase(failed_shard);
-      list->acting_recovery_backfill_shard_id_set.erase(shard_id_t(failed_osd));
-    }
+    remove_shard_from_all_listeners(pg_shard_t(failed_osd, shard_id_t(failed_osd)));
 
     // update_osdmap will query the OSDMap to determine the primary
     update_osdmap(new_osdmap);
@@ -879,7 +1443,7 @@ TEST_P(TestECFailover, BasicOSDMapUpdate) {
   EXPECT_EQ(primary_listener->osdmap, new_osdmap) << "Listener OSDMap should be updated";
 
   // Verify data can still be read after OSDMap update
-  verify_object(obj_name, test_data, 0, test_data.size());
+  verify_object(obj_name);
 }
 
 TEST_P(TestECFailover, PrimaryFailover) {
@@ -889,9 +1453,14 @@ TEST_P(TestECFailover, PrimaryFailover) {
   // Write and verify initial data
   create_and_write_verify(obj_name, test_data);
 
-  EXPECT_TRUE(listeners[0]->pgb_is_primary())
+  TestPG* test_pg_0 = get_test_pg_by_shard(0);
+  TestPG* test_pg_k = get_test_pg_by_shard(k);
+  ASSERT_TRUE(test_pg_0 != nullptr && test_pg_0->has_backend());
+  ASSERT_TRUE(test_pg_k != nullptr && test_pg_k->has_backend());
+
+  EXPECT_TRUE(test_pg_0->backend_listener->pgb_is_primary())
     << "Instance 0 should be primary before failover";
-  EXPECT_FALSE(listeners[k]->pgb_is_primary())
+  EXPECT_FALSE(test_pg_k->backend_listener->pgb_is_primary())
     << "Instance " << k << " should not be primary before failover";
 
   // Determine expected new primary based on pool optimization
@@ -903,21 +1472,32 @@ TEST_P(TestECFailover, PrimaryFailover) {
   
   simulate_osd_failure(0, expected_new_primary);
 
-  EXPECT_FALSE(listeners[0]->pgb_is_primary())
+  // After failover, OSD 0 is no longer in the acting set, so we must use
+  // get_first_test_pg_for_osd() to access it directly (bypassing the acting set)
+  TestPG* test_pg_0_after = get_first_test_pg_for_osd(0);
+  TestPG* test_pg_new_primary = get_primary_test_pg();
+  ASSERT_TRUE(test_pg_0_after != nullptr);
+  ASSERT_TRUE(test_pg_new_primary != nullptr && test_pg_new_primary->has_backend());
+
+  // OSD 0's TestPG/backend are never torn down by simulate_osd_failure() --
+  // only removed from the acting set -- so the backend still exists here;
+  // verify it's no longer primary.
+  ASSERT_TRUE(test_pg_0_after->has_backend());
+  EXPECT_FALSE(test_pg_0_after->backend_listener->pgb_is_primary())
     << "Instance 0 should not be primary after failover";
-  EXPECT_TRUE(listeners[expected_new_primary]->pgb_is_primary())
+  EXPECT_TRUE(test_pg_new_primary->backend_listener->pgb_is_primary())
     << "Instance " << expected_new_primary << " should be primary after failover";
 
   // Verify the query functions return the correct primary
   auto* new_primary_listener = get_primary_listener();
   auto* new_primary_backend = get_primary_backend();
-  EXPECT_EQ(new_primary_listener, listeners[expected_new_primary].get())
+  EXPECT_EQ(new_primary_listener, test_pg_new_primary->backend_listener.get())
     << "get_primary_listener() should return the new primary";
-  EXPECT_EQ(new_primary_backend, backends[expected_new_primary].get())
+  EXPECT_EQ(new_primary_backend, test_pg_new_primary->backend.get())
     << "get_primary_backend() should return the new primary";
 
   // Verify degraded read works after failover with EC reconstruction
-  verify_object(obj_name, test_data, 0, test_data.size());
+  verify_object(obj_name);
 
   EXPECT_TRUE(new_primary_listener != nullptr) << "Primary listener should exist after failover";
   EXPECT_GT(new_primary_listener->osdmap->get_epoch(), 1)
@@ -950,3 +1530,120 @@ INSTANTIATE_TEST_SUITE_P(
     return info.param.label;
   }
 );
+
+// ---------------------------------------------------------------------------
+// TestECStretchBackend: two-zone EC pool (k=4, m=2, 12 OSDs, abs shard == osd)
+// ---------------------------------------------------------------------------
+
+class TestECStretchBackend : public PGBackendTestFixture {
+public:
+  TestECStretchBackend() : PGBackendTestFixture(PGBackendTestFixture::EC) {
+    ec_plugin = "jerasure";
+    num_zones = 2;
+  }
+
+  void SetUp() override {
+    PGBackendTestFixture::SetUp();
+    initialize_scrub_infra();
+  }
+
+  std::set<int> ec_read_destinations() {
+    std::set<int> osds;
+    for (auto& [osd, msg] : get_primary_listener()->sent_messages_with_dest) {
+      if (msg->get_type() == MSG_OSD_EC_READ) {
+        osds.insert(osd);
+      }
+    }
+    return osds;
+  }
+};
+
+// A fast read on a zone-0 primary with every local shard up must be served
+// entirely from zone 0.
+TEST_F(TestECStretchBackend, FastReadZone0PrimaryStaysLocal) {
+  const std::string obj = "fast_read_zone0";
+  const std::string data(4 * stripe_unit, 'A');
+  create_and_write_verify(obj, data);
+  get_primary_listener()->sent_messages_with_dest.clear();
+
+  bufferlist out;
+  ASSERT_GE(read_object(obj, 0, data.size(), out, data.size(), true), 0);
+  ASSERT_EQ(out.to_str(), data);
+
+  auto osds = ec_read_destinations();
+  ASSERT_EQ(osds.size(), size_t(k + m));
+  for (int osd : osds) {
+    EXPECT_LT(osd, k + m) << "fast read went to remote-zone osd " << osd;
+  }
+}
+
+// Direct (sync) reads on zone-1 data shards: full stripe and sub-chunk.
+TEST_F(TestECStretchBackend, DirectReadZone1DataShards) {
+  const std::string obj = "direct_read_zone1";
+  std::string data;
+  for (int rel = 0; rel < k; rel++) {
+    data += std::string(stripe_unit, 'A' + rel);
+  }
+  create_and_write_verify(obj, data);
+  hobject_t hoid = make_test_object(obj);
+
+  for (int osd = k + m; osd < k + m + k; osd++) {
+    const int rel = osd - (k + m);
+    auto* ec_switch = dynamic_cast<ECSwitch*>(get_test_pg(osd, osd)->get_backend());
+    ASSERT_NE(ec_switch, nullptr);
+
+    bufferlist full;
+    EXPECT_GE(ec_switch->objects_read_local(hoid, 0, get_stripe_width(),
+                CEPH_OSD_RMW_FLAG_EC_DIRECT_READ, &full), 0);
+    EXPECT_EQ(full.to_str(), std::string(stripe_unit, 'A' + rel)) << "osd " << osd;
+
+    bufferlist part;
+    EXPECT_GE(ec_switch->objects_read_local(hoid, rel * stripe_unit + 512, 512,
+                CEPH_OSD_RMW_FLAG_EC_DIRECT_READ, &part), 0);
+    EXPECT_EQ(part.to_str(), std::string(512, 'A' + rel)) << "osd " << osd;
+  }
+}
+
+// EIO from a local shard when the local zone has exactly k shards: the
+// retry must fetch that relative shard from its zone-1 copy.
+TEST_F(TestECStretchBackend, SubReadErrorRetriesFromRemoteZone) {
+  const std::string obj = "read_error_zone";
+  const std::string data(4 * stripe_unit, 'A');
+  create_and_write_verify(obj, data);
+  simulate_multiple_osd_failures({2, 3});
+  ASSERT_EQ(get_primary_listener()->whoami_shard().osd, 0);
+
+  hobject_t hoid = make_test_object(obj);
+  get_osd_fixture(1)->store->inject_read_error(
+    ghobject_t(hoid, ghobject_t::NO_GEN, shard_id_t(1)), -EIO);
+  get_primary_listener()->sent_messages_with_dest.clear();
+
+  bufferlist out;
+  ASSERT_GE(read_object(obj, 0, data.size(), out, data.size()), 0);
+  ASSERT_EQ(out.to_str(), data);
+
+  int reads_to_osd1 = 0;
+  bool read_from_zone1 = false;
+  for (auto& [osd, msg] : get_primary_listener()->sent_messages_with_dest) {
+    if (msg->get_type() == MSG_OSD_EC_READ) {
+      reads_to_osd1 += osd == 1;
+      read_from_zone1 |= osd >= k + m;
+    }
+  }
+  EXPECT_EQ(reads_to_osd1, 1);
+  EXPECT_TRUE(read_from_zone1);
+}
+
+// Fast read on a zone-1 primary: the op completes after k replies while
+// redundant reads to other zone-1 shards are still in flight.
+TEST_F(TestECStretchBackend, FastReadZone1PrimaryWithReadsInFlight) {
+  const std::string obj = "fast_read_zone1";
+  const std::string data(4 * stripe_unit, 'A');
+  create_and_write_verify(obj, data);
+  simulate_multiple_osd_failures({0, 1, 2, 3, 4, 5});
+  ASSERT_GE(int(get_primary_listener()->whoami_shard().shard), k + m);
+
+  bufferlist out;
+  ASSERT_GE(read_object(obj, 0, data.size(), out, data.size(), true), 0);
+  ASSERT_EQ(out.to_str(), data);
+}

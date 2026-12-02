@@ -5,6 +5,7 @@
 #include "common/snap_types.h"
 #include "common/Clock.h"
 #include "common/bit_vector.hpp"
+#include "common/ceph_json.h"
 #include "include/rados/librados.hpp"
 #include "include/rbd/object_map_types.h"
 #include "include/rbd_types.h"
@@ -18,6 +19,7 @@
 #include "test/librados/test_pool_types.h"
 
 #include <errno.h>
+#include <iomanip> // for std::setw(), std::setfill()
 #include <string>
 #include <vector>
 using ceph::test::PoolType;
@@ -252,6 +254,7 @@ TEST_P(TestClsRbd, get_and_set_id)
 
 TEST_P(TestClsRbd, add_remove_child)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string oid = get_temp_image_name();
   ASSERT_EQ(0, ioctx.create(oid, true));
 
@@ -294,6 +297,7 @@ TEST_P(TestClsRbd, add_remove_child)
 
 TEST_P(TestClsRbd, directory_methods)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string oid = get_temp_image_name();
   string id, name;
   string imgname = get_temp_image_name();
@@ -410,6 +414,7 @@ TEST_P(TestClsRbd, directory_methods)
 
 TEST_P(TestClsRbd, create)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string oid = get_temp_image_name();
   uint64_t size = 20ULL << 30;
   uint64_t features = 0;
@@ -453,6 +458,7 @@ TEST_P(TestClsRbd, create)
 
 TEST_P(TestClsRbd, get_features)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string oid = get_temp_image_name();
 
   uint64_t features;
@@ -468,6 +474,7 @@ TEST_P(TestClsRbd, get_features)
 
 TEST_P(TestClsRbd, get_object_prefix)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string oid = get_temp_image_name();
 
   string object_prefix;
@@ -481,6 +488,7 @@ TEST_P(TestClsRbd, get_object_prefix)
 
 TEST_P(TestClsRbd, get_create_timestamp)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string oid = get_temp_image_name();
   ASSERT_EQ(0, create_image(&ioctx, oid, 0, 22, 0, oid, -1));
 
@@ -492,6 +500,7 @@ TEST_P(TestClsRbd, get_create_timestamp)
 
 TEST_P(TestClsRbd, get_access_timestamp)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string oid = get_temp_image_name();
   ASSERT_EQ(0, create_image(&ioctx, oid, 0, 22, 0, oid, -1));
 
@@ -502,6 +511,7 @@ TEST_P(TestClsRbd, get_access_timestamp)
 }
 TEST_P(TestClsRbd, get_modify_timestamp)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string oid = get_temp_image_name();
   ASSERT_EQ(0, create_image(&ioctx, oid, 0, 22, 0, oid, -1));
 
@@ -512,6 +522,7 @@ TEST_P(TestClsRbd, get_modify_timestamp)
 }
 TEST_P(TestClsRbd, get_data_pool)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string oid = get_temp_image_name();
 
   int64_t data_pool_id;
@@ -528,6 +539,7 @@ TEST_P(TestClsRbd, get_data_pool)
 
 TEST_P(TestClsRbd, get_size)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string oid = get_temp_image_name();
   uint64_t size;
   uint8_t order;
@@ -550,6 +562,7 @@ TEST_P(TestClsRbd, get_size)
 
 TEST_P(TestClsRbd, set_size)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string oid = get_temp_image_name();
   ASSERT_EQ(-ENOENT, set_size(&ioctx, oid, 5));
 
@@ -574,6 +587,7 @@ TEST_P(TestClsRbd, set_size)
 
 TEST_P(TestClsRbd, protection_status)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string oid = get_temp_image_name();
   string oid2 = get_temp_image_name();
   uint8_t status = RBD_PROTECTION_STATUS_UNPROTECTED;
@@ -639,6 +653,7 @@ TEST_P(TestClsRbd, protection_status)
 
 TEST_P(TestClsRbd, snapshot_limits)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   librados::ObjectWriteOperation op;
   string oid = get_temp_image_name();
   uint64_t limit;
@@ -669,6 +684,7 @@ TEST_P(TestClsRbd, snapshot_limits)
 
 TEST_P(TestClsRbd, parents_v1)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   cls::rbd::ParentImageSpec pspec;
   uint64_t size;
 
@@ -840,6 +856,7 @@ TEST_P(TestClsRbd, parents_v1)
 
 TEST_P(TestClsRbd, parents_v2)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   std::string oid = get_temp_image_name();
   cls::rbd::ParentImageSpec parent_image_spec;
   std::optional<uint64_t> parent_overlap;
@@ -972,6 +989,7 @@ TEST_P(TestClsRbd, parents_v2)
 
 TEST_P(TestClsRbd, snapshots)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   cls::rbd::SnapshotNamespace userSnapNamespace = cls::rbd::UserSnapshotNamespace();
 
   string oid = get_temp_image_name();
@@ -1121,6 +1139,7 @@ TEST_P(TestClsRbd, snapid_race)
 
 TEST_P(TestClsRbd, stripingv2)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string oid = get_temp_image_name();
   string oid2 = get_temp_image_name();
   ASSERT_EQ(0, create_image(&ioctx, oid, 10, 22, 0, oid, -1));
@@ -1251,6 +1270,74 @@ TEST_P(TestClsRbd, object_map_update)
 
 }
 
+static int num_up_osds(librados::Rados& rados)
+{
+  bufferlist out;
+  if (rados.mon_command(R"({"prefix": "osd stat", "format": "json"})", {},
+                        &out, nullptr) < 0) {
+    return -1;
+  }
+  JSONParser parser;
+  int up = -1;
+  if (parser.parse(out.c_str(), out.length())) {
+    JSONDecoder::decode_json("num_up_osds", up, &parser);
+  }
+  return up;
+}
+
+TEST_P(TestClsRbd, object_map_update_while_a_write_reads)
+{
+  // One locator puts both objects in the same PG. In a FastEC pool the
+  // write waits for its cmpext read; the update, a CALL, takes its PG log
+  // version and yields on its own read; the write's read finishes first,
+  // so the write takes a version while the update waits.
+  const int up_before = num_up_osds(rados);
+  ASSERT_LT(0, up_before);
+  ioctx.locator_set_key("same_pg");
+  string map_oid = get_temp_image_name();
+  string data_oid = get_temp_image_name();
+
+  // 256 KiB, so every read spans all the data shards
+  const uint64_t object_count = 1 << 20;
+  librados::ObjectWriteOperation resize;
+  object_map_resize(&resize, object_count, OBJECT_NONEXISTENT);
+  ASSERT_EQ(0, ioctx.operate(map_oid, &resize));
+  const std::string content(object_count / 4, 'x');
+  bufferlist data;
+  data.append(content);
+  ASSERT_EQ(0, ioctx.write_full(data_oid, data));
+
+  bufferlist cmp_data;
+  cmp_data.append(content);
+  bufferlist write_data;
+  write_data.append(content);
+  librados::ObjectWriteOperation cmp_and_write;
+  cmp_and_write.cmpext(0, cmp_data, nullptr);
+  cmp_and_write.write_full(write_data);
+  librados::ObjectWriteOperation update;
+  object_map_update(&update, 0, object_count, OBJECT_EXISTS,
+                    boost::optional<uint8_t>());
+
+  std::unique_ptr<librados::AioCompletion> write_done{
+    librados::Rados::aio_create_completion()};
+  std::unique_ptr<librados::AioCompletion> update_done{
+    librados::Rados::aio_create_completion()};
+  ASSERT_EQ(0, ioctx.aio_operate(data_oid, write_done.get(), &cmp_and_write));
+  ASSERT_EQ(0, ioctx.aio_operate(map_oid, update_done.get(), &update));
+  write_done->wait_for_complete();
+  update_done->wait_for_complete();
+  ASSERT_EQ(0, write_done->get_return_value());
+  ASSERT_EQ(0, update_done->get_return_value());
+
+  BitVector<2> osd_bit_vector;
+  ASSERT_EQ(0, object_map_load(&ioctx, map_oid, &osd_bit_vector));
+  ASSERT_EQ(OBJECT_EXISTS, osd_bit_vector[object_count - 1]);
+
+  // a primary that aborts is marked down before the ops are resent and
+  // succeed, so the ops' results alone do not show it
+  ASSERT_EQ(up_before, num_up_osds(rados));
+}
+
 TEST_P(TestClsRbd, object_map_load_enoent)
 {
   string oid = get_temp_image_name();
@@ -1347,6 +1434,7 @@ TEST_P(TestClsRbd, object_map_snap_remove)
 
 TEST_P(TestClsRbd, flags)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string oid = get_temp_image_name();
   ASSERT_EQ(0, create_image(&ioctx, oid, 0, 22, 0, oid, -1));
 
@@ -1374,6 +1462,7 @@ TEST_P(TestClsRbd, flags)
 
 TEST_P(TestClsRbd, metadata)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string oid = get_temp_image_name();
   ASSERT_EQ(0, create_image(&ioctx, oid, 0, 22, 0, oid, -1));
 
@@ -1434,6 +1523,7 @@ TEST_P(TestClsRbd, metadata)
 
 TEST_P(TestClsRbd, set_features)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string oid = get_temp_image_name();
   uint64_t base_features = RBD_FEATURE_LAYERING | RBD_FEATURE_DEEP_FLATTEN;
   ASSERT_EQ(0, create_image(&ioctx, oid, 0, 22, base_features, oid, -1));
@@ -1470,6 +1560,7 @@ TEST_P(TestClsRbd, set_features)
 }
 
 TEST_P(TestClsRbd, mirror) {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   ioctx.remove(RBD_MIRRORING);
 
   std::vector<cls::rbd::MirrorPeer> peers;
@@ -1607,6 +1698,7 @@ TEST_P(TestClsRbd, mirror) {
 }
 
 TEST_P(TestClsRbd, mirror_image) {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   ioctx.remove(RBD_MIRRORING);
 
   std::map<std::string, std::string> mirror_image_ids;
@@ -1673,6 +1765,7 @@ TEST_P(TestClsRbd, mirror_image) {
 }
 
 TEST_P(TestClsRbd, mirror_image_status) {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   struct WatchCtx : public librados::WatchCtx2 {
     librados::IoCtx *m_ioctx;
 
@@ -2022,6 +2115,7 @@ TEST_P(TestClsRbd, mirror_image_status) {
 
 TEST_P(TestClsRbd, mirror_image_map)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   ioctx.remove(RBD_MIRROR_LEADER);
 
   std::map<std::string, cls::rbd::MirrorImageMap> image_mapping;
@@ -2080,6 +2174,7 @@ TEST_P(TestClsRbd, mirror_image_map)
 }
 
 TEST_P(TestClsRbd, mirror_instances) {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   ioctx.remove(RBD_MIRROR_LEADER);
 
   std::vector<std::string> instance_ids;
@@ -2110,6 +2205,7 @@ TEST_P(TestClsRbd, mirror_instances) {
 }
 
 TEST_P(TestClsRbd, mirror_snapshot) {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string oid = get_temp_image_name();
   ASSERT_EQ(0, create_image(&ioctx, oid, 10, 22, 0, oid, -1));
 
@@ -2179,6 +2275,7 @@ TEST_P(TestClsRbd, mirror_snapshot) {
 }
 
 TEST_P(TestClsRbd, group_dir_list) {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string group_id1 = "cgid1";
   string group_name1 = "cgname1";
   string group_id2 = "cgid2";
@@ -2211,6 +2308,7 @@ void add_group_to_dir(librados::IoCtx ioctx, string group_id, string group_name)
 }
 
 TEST_P(TestClsRbd, group_dir_add) {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   ioctx.remove(RBD_GROUP_DIRECTORY);
 
   string group_id = "cgid";
@@ -2219,6 +2317,7 @@ TEST_P(TestClsRbd, group_dir_add) {
 }
 
 TEST_P(TestClsRbd, dir_add_already_existing) {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   ioctx.remove(RBD_GROUP_DIRECTORY);
 
   string group_id = "cgidexisting";
@@ -2229,6 +2328,7 @@ TEST_P(TestClsRbd, dir_add_already_existing) {
 }
 
 TEST_P(TestClsRbd, group_dir_rename) {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   ioctx.remove(RBD_GROUP_DIRECTORY);
 
   string group_id = "cgid";
@@ -2255,6 +2355,7 @@ TEST_P(TestClsRbd, group_dir_rename) {
 }
 
 TEST_P(TestClsRbd, group_dir_remove) {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   ioctx.remove(RBD_GROUP_DIRECTORY);
 
   string group_id = "cgidtodel";
@@ -2269,6 +2370,7 @@ TEST_P(TestClsRbd, group_dir_remove) {
 }
 
 TEST_P(TestClsRbd, group_dir_remove_missing) {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   ioctx.remove(RBD_GROUP_DIRECTORY);
 
   string group_id = "cgidtodelmissing";
@@ -2305,6 +2407,7 @@ void test_image_add(librados::IoCtx &ioctx, const string& group_id,
 }
 
 TEST_P(TestClsRbd, group_image_add) {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string group_id = "group_id";
   ASSERT_EQ(0, ioctx.create(group_id, true));
 
@@ -2314,6 +2417,7 @@ TEST_P(TestClsRbd, group_image_add) {
 }
 
 TEST_P(TestClsRbd, group_image_remove) {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string group_id = "group_id1";
   ASSERT_EQ(0, ioctx.create(group_id, true));
 
@@ -2329,6 +2433,7 @@ TEST_P(TestClsRbd, group_image_remove) {
 }
 
 TEST_P(TestClsRbd, group_image_list) {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string group_id = "group_id2";
   ASSERT_EQ(0, ioctx.create(group_id, true));
 
@@ -2352,6 +2457,7 @@ TEST_P(TestClsRbd, group_image_list) {
 }
 
 TEST_P(TestClsRbd, group_image_clean) {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string group_id = "group_id3";
   ASSERT_EQ(0, ioctx.create(group_id, true));
 
@@ -2381,6 +2487,7 @@ TEST_P(TestClsRbd, group_image_clean) {
 }
 
 TEST_P(TestClsRbd, image_group_add) {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   int64_t pool_id = ioctx.get_id();
   string image_id = "imageid";
 
@@ -2404,6 +2511,7 @@ TEST_P(TestClsRbd, image_group_add) {
 }
 
 TEST_P(TestClsRbd, image_group_remove) {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   int64_t pool_id = ioctx.get_id();
   string image_id = "image_id";
 
@@ -2425,6 +2533,7 @@ TEST_P(TestClsRbd, image_group_remove) {
 }
 
 TEST_P(TestClsRbd, image_group_get) {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   int64_t pool_id = ioctx.get_id();
   string image_id = "imageidgroupspec";
 
@@ -2462,6 +2571,7 @@ TEST_P(TestClsRbd, group_snap_set_empty_id) {
 }
 
 TEST_P(TestClsRbd, group_snap_set_duplicate_id) {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string group_id = "group_id_snap_add_duplicate_id";
   ASSERT_EQ(0, ioctx.create(group_id, true));
 
@@ -2474,6 +2584,7 @@ TEST_P(TestClsRbd, group_snap_set_duplicate_id) {
 }
 
 TEST_P(TestClsRbd, group_snap_set_duplicate_name) {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string group_id = "group_id_snap_add_duplicate_name";
   ASSERT_EQ(0, ioctx.create(group_id, true));
 
@@ -2487,6 +2598,7 @@ TEST_P(TestClsRbd, group_snap_set_duplicate_name) {
 }
 
 TEST_P(TestClsRbd, group_snap_set) {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string group_id = "group_id_snap_add";
   ASSERT_EQ(0, ioctx.create(group_id, true));
 
@@ -2505,6 +2617,7 @@ TEST_P(TestClsRbd, group_snap_set) {
 }
 
 TEST_P(TestClsRbd, group_snap_list) {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string group_id = "group_id_snap_list";
   ASSERT_EQ(0, ioctx.create(group_id, true));
 
@@ -2569,6 +2682,7 @@ static std::string hexify(int v) {
 }
 
 TEST_P(TestClsRbd, group_snap_list_max_return) {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string group_id = "group_id_snap_list_max_return";
   ASSERT_EQ(0, ioctx.create(group_id, true));
 
@@ -2599,6 +2713,7 @@ TEST_P(TestClsRbd, group_snap_list_max_return) {
 }
 
 TEST_P(TestClsRbd, group_snap_list_max_read) {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string group_id = "group_id_snap_list_max_read";
   ASSERT_EQ(0, ioctx.create(group_id, true));
 
@@ -2622,6 +2737,7 @@ TEST_P(TestClsRbd, group_snap_list_max_read) {
 }
 
 TEST_P(TestClsRbd, group_snap_remove) {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string group_id = "group_id_snap_remove";
   ASSERT_EQ(0, ioctx.create(group_id, true));
 
@@ -2646,9 +2762,16 @@ TEST_P(TestClsRbd, group_snap_remove) {
 
   ASSERT_EQ(1U, keys.size());
   ASSERT_EQ("snap_max_order", *keys.begin());
+
+  // A new snapshot can be added only in GROUP_SNAPSHOT_STATE_INCOMPLETE.
+  snap.state = cls::rbd::GROUP_SNAPSHOT_STATE_COMPLETE;
+  ASSERT_EQ(-EINVAL, group_snap_set(&ioctx, group_id, snap));
+  ASSERT_EQ(0, ioctx.omap_get_keys(group_id, "", 10, &keys));
+  ASSERT_EQ(set<string>{"snap_max_order"}, keys);
 }
 
 TEST_P(TestClsRbd, group_snap_remove_without_order) {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string group_id = "group_id_snap_remove_without_order";
   ASSERT_EQ(0, ioctx.create(group_id, true));
 
@@ -2678,6 +2801,7 @@ TEST_P(TestClsRbd, group_snap_remove_without_order) {
 }
 
 TEST_P(TestClsRbd, group_snap_get_by_id) {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string group_id = "group_id_snap_get_by_id";
   ASSERT_EQ(0, ioctx.create(group_id, true));
 
@@ -2697,6 +2821,7 @@ TEST_P(TestClsRbd, group_snap_get_by_id) {
 
 TEST_P(TestClsRbd, trash_methods)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string id = "123456789";
   string id2 = "123456780";
 
@@ -2760,6 +2885,7 @@ TEST_P(TestClsRbd, trash_methods)
 
 TEST_P(TestClsRbd, op_features)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string oid = get_temp_image_name();
   ASSERT_EQ(0, create_image(&ioctx, oid, 0, 22, 0, oid, -1));
 
@@ -2808,6 +2934,7 @@ TEST_P(TestClsRbd, op_features)
 
 TEST_P(TestClsRbd, clone_parent)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string oid = get_temp_image_name();
   ASSERT_EQ(0, create_image(&ioctx, oid, 0, 22, 0, oid, -1));
   ASSERT_EQ(0, snapshot_add(&ioctx, oid, 123, "user_snap"));
@@ -2886,6 +3013,7 @@ TEST_P(TestClsRbd, clone_parent)
 
 TEST_P(TestClsRbd, clone_parent_ns)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string oid = get_temp_image_name();
   ASSERT_EQ(0, create_image(&ioctx, oid, 0, 22, 0, oid, -1));
   ASSERT_EQ(0, snapshot_add(&ioctx, oid, 123, "user_snap"));
@@ -2914,6 +3042,7 @@ TEST_P(TestClsRbd, clone_parent_ns)
 
 TEST_P(TestClsRbd, clone_child)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string oid = get_temp_image_name();
   ASSERT_EQ(0, create_image(&ioctx, oid, 0, 22,
                             RBD_FEATURE_LAYERING | RBD_FEATURE_DEEP_FLATTEN,
@@ -2949,6 +3078,7 @@ TEST_P(TestClsRbd, clone_child)
 
 TEST_P(TestClsRbd, namespace_methods)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string name1 = "123456789";
   string name2 = "123456780";
 
@@ -2981,6 +3111,7 @@ TEST_P(TestClsRbd, namespace_methods)
 
 TEST_P(TestClsRbd, migration)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string oid = get_temp_image_name();
   ASSERT_EQ(0, create_image(&ioctx, oid, 0, 22, 0, oid, -1));
 
@@ -3047,6 +3178,7 @@ TEST_P(TestClsRbd, migration)
 
 TEST_P(TestClsRbd, migration_v1)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   bufferlist header;
   header.append(RBD_HEADER_TEXT, sizeof(RBD_HEADER_TEXT));
   string oid = get_temp_image_name();

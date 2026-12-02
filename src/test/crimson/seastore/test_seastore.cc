@@ -90,6 +90,36 @@ struct seastore_test_t :
       std::move(t)).get();
   }
 
+  SeaStore::Shard &seastore_shard() {
+    return static_cast<SeaStore::Shard&>(*sharded_seastore);
+  }
+
+  uint64_t submit_concurrently(std::vector<CTransaction> &&txns) {
+    const auto before = seastore_shard().get_num_batches();
+    std::vector<seastar::future<>> futs;
+    for (auto &t : txns) {
+      futs.push_back(sharded_seastore->do_transaction(coll, std::move(t)));
+    }
+    seastar::when_all_succeed(futs.begin(), futs.end()).get();
+    return seastore_shard().get_num_batches() - before;
+  }
+
+  static CTransaction make_write_txn(
+    const coll_t &cid, const ghobject_t &oid, size_t len, char fill) {
+    bufferlist bl;
+    bl.append(std::string(len, fill));
+    CTransaction t;
+    t.write(cid, oid, 0, bl.length(), bl);
+    return t;
+  }
+
+  void check_contents(const ghobject_t &oid, size_t len, char fill) {
+    auto ret = sharded_seastore->read(coll, oid, 0, len).unsafe_get();
+    bufferlist expected;
+    expected.append(std::string(len, fill));
+    EXPECT_EQ(ret, expected);
+  }
+
   void set_meta(
     const std::string& key,
     const std::string& value) {
@@ -207,7 +237,6 @@ struct seastore_test_t :
     void remove(
       CTransaction &t) {
       t.remove(cid, oid);
-      t.remove_collection(cid);
     }
 
     void remove(
@@ -569,9 +598,9 @@ struct seastore_test_t :
     }
 
     void check_size(SeaStoreShard &sharded_seastore) {
-      auto st = sharded_seastore.stat(
-	coll,
-	oid).get();
+      auto st = sharded_seastore.stat(coll, oid).handle_error(
+        SeaStoreShard::stat_ertr::assert_all("stat failed in check_size")
+      ).get();
       EXPECT_EQ(contents.length(), st.st_size);
     }
 
@@ -894,9 +923,100 @@ TEST_P(seastore_test_t, collection_split)
 	coll_t test_coll2{spg_t{pg_t{17, 0}}};
 	sharded_seastore->create_new_collection(test_coll2).get();
 	CTransaction t;
+	t.create_collection(test_coll2, 5);
 	t.split_collection(test_coll, 5, 5, test_coll2);
 	do_transaction(std::move(t));
       }
+    }
+  });
+}
+
+TEST_P(seastore_test_t, collection_split_with_clone)
+{
+  run_async([this] {
+    coll_t test_coll{spg_t{pg_t{1, 0}}};
+    coll_t test_coll2{spg_t{pg_t{17, 0}}};
+    auto src_coll = sharded_seastore->create_new_collection(test_coll).get();
+    {
+      CTransaction t;
+      t.create_collection(test_coll, 0);
+      do_transaction(std::move(t));
+    }
+    auto dst_coll = sharded_seastore->create_new_collection(test_coll2).get();
+    {
+      CTransaction t;
+      t.create_collection(test_coll2, 0);
+      do_transaction(std::move(t));
+    }
+
+    auto src_obj = object_state_t{test_coll, src_coll, make_oid(0)};
+    src_obj.write(*sharded_seastore, 0, 4096, 'a');
+    // No write after clone data mapping is still shared
+    // need_cow() set, no write since sthe clone was taken.
+    src_obj.clone(*sharded_seastore, 10);
+
+    {
+      CTransaction t;
+      t.split_collection(test_coll, 0, 0, test_coll2);
+      do_transaction(std::move(t));
+    }
+
+    auto dst_obj = object_state_t{test_coll2, dst_coll, src_obj.oid};
+    dst_obj.contents = src_obj.contents;
+    dst_obj.omap = src_obj.omap;
+    dst_obj.clone_contents = src_obj.clone_contents;
+    dst_obj.read(*sharded_seastore, 0, 4096);
+
+    auto dst_clone10 = dst_obj.get_clone(10);
+    dst_clone10.read(*sharded_seastore, 0, 4096);
+  });
+}
+
+TEST_P(seastore_test_t, collection_split_with_omap)
+{
+  run_async([this] {
+    coll_t test_coll{spg_t{pg_t{1, 0}}};
+    coll_t test_coll2{spg_t{pg_t{17, 0}}};
+    auto src_coll = sharded_seastore->create_new_collection(test_coll).get();
+    {
+      CTransaction t;
+      t.create_collection(test_coll, 0);
+      do_transaction(std::move(t));
+    }
+    auto dst_coll = sharded_seastore->create_new_collection(test_coll2).get();
+    {
+      CTransaction t;
+      t.create_collection(test_coll2, 0);
+      do_transaction(std::move(t));
+    }
+
+    auto src_obj = object_state_t{test_coll, src_coll, make_oid(0)};
+    // No write -- isolates the metadata-region move from the data-region
+    // move that collection_split_with_clone already covers.
+    src_obj.touch(*sharded_seastore);
+    for (int i = 0; i < 10; i++) {
+      bufferlist bl;
+      std::string val = "value" + std::to_string(i);
+      bl.append(val);
+      src_obj.set_omap(*sharded_seastore, "key" + std::to_string(i), bl);
+    }
+
+    {
+      CTransaction t;
+      // bits=0 matches every object regardless of hash, so this object
+      // is guaranteed to move.
+      t.split_collection(test_coll, 0, 0, test_coll2);
+      do_transaction(std::move(t));
+    }
+
+    auto dst_obj = object_state_t{test_coll2, dst_coll, src_obj.oid};
+    dst_obj.omap = src_obj.omap;
+    auto kvs = dst_obj.get_omaps(*sharded_seastore, std::string());
+    EXPECT_EQ(kvs.size(), src_obj.omap.size());
+    for (auto &[k, v] : src_obj.omap) {
+      auto it = kvs.find(k);
+      ASSERT_NE(it, kvs.end()) << "missing omap key " << k;
+      EXPECT_EQ(it->second, v) << "wrong value for omap key " << k;
     }
   });
 }
@@ -938,6 +1058,58 @@ TEST_P(seastore_test_t, collection_merge)
   });
 }
 
+TEST_P(seastore_test_t, collection_merge_with_clone)
+{
+  run_async([this] {
+    coll_t src_coll_id{spg_t{pg_t{17, 0}}};
+    coll_t dest_coll_id{spg_t{pg_t{1, 0}}};
+
+    auto dest_coll = sharded_seastore->create_new_collection(dest_coll_id).get();
+    {
+      CTransaction t;
+      t.create_collection(dest_coll_id, 0);
+      do_transaction(std::move(t));
+    }
+    auto src_coll = sharded_seastore->create_new_collection(src_coll_id).get();
+    {
+      CTransaction t;
+      t.create_collection(src_coll_id, 0);
+      do_transaction(std::move(t));
+    }
+
+    auto src_obj = object_state_t{src_coll_id, src_coll, make_oid(0)};
+    src_obj.write(*sharded_seastore, 0, 4096, 'a');
+    // No write after clone data mapping is still shared
+    // need_cow() set, no write since sthe clone was taken.
+    src_obj.clone(*sharded_seastore, 10);
+
+    {
+      CTransaction t;
+      t.merge_collection(src_coll_id, dest_coll_id, 0);
+      do_transaction(std::move(t));
+    }
+
+    auto dst_obj = object_state_t{dest_coll_id, dest_coll, src_obj.oid};
+    dst_obj.contents = src_obj.contents;
+    dst_obj.omap = src_obj.omap;
+    dst_obj.clone_contents = src_obj.clone_contents;
+    dst_obj.read(*sharded_seastore, 0, 4096);
+
+    auto dst_clone10 = dst_obj.get_clone(10);
+    dst_clone10.read(*sharded_seastore, 0, 4096);
+
+    auto raw = seastore->list_collections().get();
+    std::vector<coll_t> colls;
+    colls.reserve(raw.size());
+    std::ranges::transform(raw, std::back_inserter(colls),
+                           [](const auto& p) { return p.first; });
+    EXPECT_EQ(colls.size(), 2u);
+    EXPECT_TRUE(contains(colls, coll_name));
+    EXPECT_TRUE(contains(colls, dest_coll_id));
+    EXPECT_FALSE(contains(colls, src_coll_id));
+  });
+}
+
 TEST_P(seastore_test_t, meta) {
   run_async([this] {
     set_meta("key1", "value1");
@@ -968,9 +1140,13 @@ TEST_P(seastore_test_t, touch_stat_list_remove)
 TEST_P(seastore_test_t, stat_nonexistent)
 {
   run_async([this] {
-    auto st = sharded_seastore->stat(
-      coll,
-      make_oid(99)).get();
+    auto st = sharded_seastore->stat(coll, make_oid(99)).handle_error(
+      crimson::ct_error::enoent::handle([] {
+        struct stat empty = {};
+        return seastar::make_ready_future<struct stat>(empty);
+      }),
+      crimson::ct_error::assert_all("stat failed in stat_nonexistent")
+    ).get();
     EXPECT_EQ(st.st_size, 0);
   });
 }
@@ -1092,6 +1268,25 @@ TEST_P(seastore_test_t, rename)
     test_obj.rename(*sharded_seastore, test_other);
     test_other.read(*sharded_seastore, 0, 4096);
     test_other.check_omap(*sharded_seastore, refiter, callback);
+  });
+}
+
+TEST_P(seastore_test_t, rename_after_clone)
+{
+  run_async([this] {
+    auto &test_obj = get_object(make_oid(0));
+    test_obj.write(*sharded_seastore, 0, 4096, 'a');
+    test_obj.clone(*sharded_seastore, 10);
+
+    auto test_other = object_state_t{
+      test_obj.cid,
+      test_obj.coll,
+      ghobject_t(hobject_t(sobject_t(std::string("object_1"), CEPH_NOSNAP)))};
+    test_obj.rename(*sharded_seastore, test_other);
+    test_other.read(*sharded_seastore, 0, 4096);
+
+    auto clone_obj10 = test_obj.get_clone(10);
+    clone_obj10.read(*sharded_seastore, 0, 4096);
   });
 }
 
@@ -1432,6 +1627,206 @@ TEST_P(seastore_test_t, simple_extent_test)
   });
 }
 
+TEST_P(seastore_test_t, cross_collection_batch)
+{
+  run_async([this] {
+    coll_t coll2_name{spg_t{pg_t{1, 0}}};
+    auto coll2 = sharded_seastore->create_new_collection(coll2_name).get();
+    {
+      CTransaction t;
+      t.create_collection(coll2_name, 0);
+      sharded_seastore->do_transaction(coll2, std::move(t)).get();
+    }
+
+    auto check = [this](CollectionRef c, const ghobject_t &oid, char fill) {
+      auto ret = sharded_seastore->read(c, oid, 0, 4096).unsafe_get();
+      bufferlist expected;
+      expected.append(std::string(4096, fill));
+      EXPECT_EQ(ret, expected);
+    };
+
+    // The first transaction may commit before the others are submitted, and
+    // then nothing is merged: retry until a batch was merged.
+    bool merged = false;
+    for (char fill = 'a'; fill < 'a' + 10 && !merged; ++fill) {
+      const auto before = seastore_shard().get_num_batches();
+      std::vector<seastar::future<>> futs;
+      futs.push_back(sharded_seastore->do_transaction(
+        coll, make_write_txn(coll_name, make_oid(1), 4096, fill)));
+      futs.push_back(sharded_seastore->do_transaction(
+        coll, make_write_txn(coll_name, make_oid(0), 4096, fill + 1)));
+      futs.push_back(sharded_seastore->do_transaction(
+        coll2, make_write_txn(coll2_name, make_oid(0), 4096, fill + 2)));
+      seastar::when_all_succeed(futs.begin(), futs.end()).get();
+      merged = seastore_shard().get_num_batches() - before < 3;
+
+      check(coll, make_oid(1), fill);
+      check(coll, make_oid(0), fill + 1);
+      check(coll2, make_oid(0), fill + 2);
+    }
+    EXPECT_TRUE(merged);
+  });
+}
+
+TEST_P(seastore_test_t, batch_limit_txns)
+{
+  run_async([this] {
+    seastore_shard().set_batch_limits(2, 0);
+    std::vector<CTransaction> txns;
+    for (int i = 0; i < 5; ++i) {
+      txns.push_back(make_write_txn(coll_name, make_oid(i), 4096, 'a' + i));
+    }
+    EXPECT_EQ(submit_concurrently(std::move(txns)), 3u);
+    for (int i = 0; i < 5; ++i) {
+      check_contents(make_oid(i), 4096, 'a' + i);
+    }
+
+    seastore_shard().set_batch_limits(0, 0);
+    txns.clear();
+    for (int i = 0; i < 5; ++i) {
+      txns.push_back(make_write_txn(coll_name, make_oid(i), 4096, 'f' + i));
+    }
+    EXPECT_EQ(submit_concurrently(std::move(txns)), 2u);
+    for (int i = 0; i < 5; ++i) {
+      check_contents(make_oid(i), 4096, 'f' + i);
+    }
+  });
+}
+
+TEST_P(seastore_test_t, batch_limit_bytes)
+{
+  run_async([this] {
+    seastore_shard().set_batch_limits(0, 40 << 10);
+    std::vector<CTransaction> txns;
+    for (int i = 0; i < 5; ++i) {
+      txns.push_back(make_write_txn(coll_name, make_oid(i), 16384, 'a' + i));
+    }
+    EXPECT_EQ(submit_concurrently(std::move(txns)), 3u);
+    for (int i = 0; i < 5; ++i) {
+      check_contents(make_oid(i), 16384, 'a' + i);
+    }
+
+    seastore_shard().set_batch_limits(0, 1024);
+    txns.clear();
+    for (int i = 0; i < 3; ++i) {
+      txns.push_back(make_write_txn(coll_name, make_oid(i), 4096, 'f' + i));
+    }
+    EXPECT_EQ(submit_concurrently(std::move(txns)), 3u);
+    for (int i = 0; i < 3; ++i) {
+      check_contents(make_oid(i), 4096, 'f' + i);
+    }
+  });
+}
+
+TEST_P(seastore_test_t, batch_limit_keeps_order)
+{
+  run_async([this] {
+    seastore_shard().set_batch_limits(2, 0);
+    std::vector<CTransaction> txns;
+    for (int i = 0; i < 9; ++i) {
+      txns.push_back(make_write_txn(coll_name, make_oid(0), 4096, 'a' + i));
+    }
+    EXPECT_EQ(submit_concurrently(std::move(txns)), 5u);
+    check_contents(make_oid(0), 4096, 'a' + 8);
+  });
+}
+
+TEST_P(seastore_test_t, batch_solo_op)
+{
+  run_async([this] {
+    std::vector<CTransaction> txns;
+    txns.push_back(make_write_txn(coll_name, make_oid(0), 4096, 'a'));
+    txns.push_back(make_write_txn(coll_name, make_oid(1), 4096, 'b'));
+    {
+      CTransaction t;
+      t.omap_rmkeys(coll_name, make_oid(0), std::set<std::string>{"key"});
+      txns.push_back(std::move(t));
+    }
+    txns.push_back(make_write_txn(coll_name, make_oid(2), 4096, 'c'));
+    EXPECT_EQ(submit_concurrently(std::move(txns)), 4u);
+    check_contents(make_oid(0), 4096, 'a');
+    check_contents(make_oid(1), 4096, 'b');
+    check_contents(make_oid(2), 4096, 'c');
+  });
+}
+
+TEST_P(seastore_test_t, batch_solo_clone)
+{
+  run_async([this] {
+    sharded_seastore->do_transaction(
+      coll, make_write_txn(coll_name, make_oid(0), 4096, 'a')).get();
+    std::vector<CTransaction> txns;
+    txns.push_back(make_write_txn(coll_name, make_oid(1), 4096, 'b'));
+    txns.push_back(make_write_txn(coll_name, make_oid(2), 4096, 'c'));
+    {
+      auto coid = make_oid(0);
+      coid.hobj.snap = 10;
+      CTransaction t;
+      t.clone(coll_name, make_oid(0), coid);
+      txns.push_back(std::move(t));
+    }
+    txns.push_back(make_write_txn(coll_name, make_oid(3), 4096, 'd'));
+    EXPECT_EQ(submit_concurrently(std::move(txns)), 4u);
+    check_contents(make_oid(1), 4096, 'b');
+    check_contents(make_oid(2), 4096, 'c');
+    check_contents(make_oid(3), 4096, 'd');
+  });
+}
+
+TEST_P(seastore_test_t, batch_tree_growth_many_collections)
+{
+  run_async([this] {
+    constexpr int num_colls = 4;
+    constexpr int num_objs = 200;
+    std::vector<std::pair<coll_t, CollectionRef>> colls;
+    colls.emplace_back(coll_name, coll);
+    for (int c = 1; c < num_colls; ++c) {
+      coll_t cn{spg_t{pg_t{static_cast<ps_t>(c), 0}}};
+      auto cr = sharded_seastore->create_new_collection(cn).get();
+      CTransaction t;
+      t.create_collection(cn, 0);
+      sharded_seastore->do_transaction(cr, std::move(t)).get();
+      colls.emplace_back(cn, cr);
+    }
+
+    auto submit_all = [&](auto make_txn) {
+      const auto before = seastore_shard().get_num_batches();
+      std::vector<seastar::future<>> futs;
+      for (int i = 0; i < num_objs; ++i) {
+        for (auto &[cn, cr] : colls) {
+          futs.push_back(sharded_seastore->do_transaction(cr, make_txn(cn, i)));
+        }
+      }
+      seastar::when_all_succeed(futs.begin(), futs.end()).get();
+      return seastore_shard().get_num_batches() - before;
+    };
+
+    auto num_batches = submit_all([](const coll_t &cn, int i) {
+      return make_write_txn(cn, make_oid(i), 4096, 'a' + i % 26);
+    });
+    EXPECT_LT(num_batches, uint64_t(num_colls * num_objs));
+    for (auto &[cn, cr] : colls) {
+      for (int i = 0; i < num_objs; ++i) {
+        auto ret = sharded_seastore->read(cr, make_oid(i), 0, 4096).unsafe_get();
+        bufferlist expected;
+        expected.append(std::string(4096, 'a' + i % 26));
+        EXPECT_EQ(ret, expected);
+      }
+    }
+
+    num_batches = submit_all([](const coll_t &cn, int i) {
+      CTransaction t;
+      t.remove(cn, make_oid(i));
+      return t;
+    });
+    EXPECT_LT(num_batches, uint64_t(num_colls * num_objs));
+    for (auto &[cn, cr] : colls) {
+      EXPECT_EQ(
+        sharded_seastore->exists(cr, make_oid(0)).unsafe_get(), false);
+    }
+  });
+}
+
 TEST_P(seastore_test_t, fiemap_empty)
 {
   run_async([this] {
@@ -1638,6 +2033,17 @@ TEST_P(seastore_test_t, zero)
 }
 
 #include "crimson/os/seastore/omap_manager/log/log_node.h"
+TEST_P(seastore_test_t, repeated_set_alloc_hint_log_is_idempotent)
+{
+  run_async([this] {
+    auto &obj = get_object(make_oid(2001));
+    obj.touch(*sharded_seastore);
+    obj.set_log_object(*sharded_seastore);
+    obj.set_log_object(*sharded_seastore);
+    obj.set_log_object(*sharded_seastore);
+  });
+}
+
 TEST_P(seastore_test_t, pgmeta_io)
 {
   run_async([this] {
@@ -2072,6 +2478,85 @@ TEST_P(seastore_test_t, pgmeta_io)
       do_transaction(std::move(t));
       test_obj.check_omap_key(*sharded_seastore, key);
       test_obj.rm_omap_range(*sharded_seastore, key, key);
+    }
+  });
+}
+
+// A set of pg log keys with gaps in it does not qualify as a range, so
+// omap_rm_keys() falls back to matching the keys while walking the chain.
+// Both groups it splits its input into - the dup_ keys and the rest - must be
+// removed from their own chain. See https://tracker.ceph.com/issues/81486.
+TEST_P(seastore_test_t, pglog_rm_discontinuous_keys)
+{
+  run_async([this] {
+    auto &test_obj = get_object(make_oid(0));
+    test_obj.touch(*sharded_seastore);
+    test_obj.set_log_object(*sharded_seastore);
+
+    auto generate_key = [](epoch_t e, version_t v) {
+      char key[32] = {0};
+      key[31] = 0;
+      ritoa<uint64_t, 10, 20>(v, key + 31);
+      key[10] = '.';
+      ritoa<uint32_t, 10, 10>(e, key + 10);
+      return std::string(key);
+    };
+
+    // Fill both chains, a pg log entry and its dup_ twin per version. The
+    // values are large enough for the entries to span several LogNodes.
+    const epoch_t epoch = 11;
+    const int entries = 128;
+    std::set<std::string> log_keys, dup_keys;
+    for (int i = 0; i < entries; i++) {
+      std::string key = generate_key(epoch, 100 + i);
+      bufferlist l;
+      l.append(std::string(240, (char)((i % 10) + '0')));
+      std::map<std::string, bufferlist> kvs;
+      kvs[key] = l;
+      kvs["dup_" + key] = l;
+      CTransaction t;
+      test_obj.set_omaps(t, kvs);
+      do_transaction(std::move(t));
+      log_keys.insert(key);
+      dup_keys.insert("dup_" + key);
+    }
+    auto kvs = test_obj.get_omaps(*sharded_seastore, std::string());
+    EXPECT_EQ(kvs.size(), test_obj.omap.size());
+
+    // Every other key of each group: the gaps keep is_continuous_fixed_width()
+    // from recognizing a range.
+    auto every_other = [](const std::set<std::string> &keys) {
+      std::set<std::string> ret;
+      int i = 0;
+      for (const auto &key : keys) {
+        if (i++ % 2 == 0) {
+          ret.insert(key);
+        }
+      }
+      return ret;
+    };
+    auto removed_log = every_other(log_keys);
+    auto removed_dup = every_other(dup_keys);
+    ASSERT_FALSE(crimson::os::seastore::log_manager::is_continuous_fixed_width(
+      removed_log));
+    ASSERT_FALSE(crimson::os::seastore::log_manager::is_continuous_fixed_width(
+      removed_dup));
+
+    std::set<std::string> to_remove = removed_log;
+    to_remove.insert(removed_dup.begin(), removed_dup.end());
+    test_obj.rm_omaps(*sharded_seastore, to_remove);
+
+    kvs = test_obj.get_omaps(*sharded_seastore, std::string());
+    EXPECT_EQ(kvs.size(), test_obj.omap.size());
+    for (const auto &key : to_remove) {
+      EXPECT_EQ(kvs.find(key), kvs.end()) << "key " << key << " not removed";
+      test_obj.check_omap_key(*sharded_seastore, key);
+    }
+    // the keys in the gaps are still there
+    for (const auto &key : test_obj.omap) {
+      EXPECT_NE(kvs.find(key.first), kvs.end()) << "key " << key.first
+        << " wrongly removed";
+      test_obj.check_omap_key(*sharded_seastore, key.first);
     }
   });
 }
